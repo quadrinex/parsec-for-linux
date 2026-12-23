@@ -20,3 +20,15 @@ static int portal_start(struct cap_stream *s, const struct plh_cap_output *o) { 
 static void portal_stop(struct cap_stream *s) { (void)s; }
 const struct cap_backend_ops cap_backend_portal = { "portal", PLH_CAP_BACKEND_PORTAL, portal_start, portal_stop };
 #endif
+
+#ifndef PLH_HAVE_X11
+static int x11_start(struct cap_stream *s, const struct plh_cap_output *o) { (void)s; (void)o; return PLH_E_NOENT; }
+static void x11_stop(struct cap_stream *s) { (void)s; }
+const struct cap_backend_ops cap_backend_x11 = { "x11", PLH_CAP_BACKEND_X11, x11_start, x11_stop };
+
+int cap_outputs_query_x11(struct plh_cap_output *out, int max)
+{
+    (void)out; (void)max;
+    return -1;
+}
+#endif

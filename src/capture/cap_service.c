@@ -14,6 +14,31 @@
 static struct cap_stream *streams;
 static uint32_t next_stream_id = 1;
 static pthread_mutex_t cap_export_mu = PTHREAD_MUTEX_INITIALIZER;
+static int cursor_vis_notified = -1;
+
+/* Aggregate cursor visibility across active streams and notify the input service on change.
+ * When no stream reports a hidden cursor (or all streams close), resets to 1 (visible)
+ * so relative mouse mode cannot get stuck active. */
+static void cursor_vis_update(void)
+{
+    int any_reported = 0;
+    int any_visible = 0;
+    for (struct cap_stream *cur = streams; cur; cur = cur->next) {
+        if (cur->dead) continue;
+        if (cur->last_cursor.stream_id) {
+            any_reported = 1;
+            if (cur->last_cursor.visible) {
+                any_visible = 1;
+                break;
+            }
+        }
+    }
+    int vis = (!any_reported || any_visible) ? 1 : 0;
+    if (vis != cursor_vis_notified) {
+        cursor_vis_notified = vis;
+        plh_input_notify_cursor_visible(vis);
+    }
+}
 
 struct cap_frame_ref {
     struct cap_stream *s;
@@ -363,6 +388,7 @@ void cap_stream_cursor(struct cap_stream *s, int visible, int32_t x, int32_t y, 
         c.hot_x == s->last_cursor.hot_x && c.hot_y == s->last_cursor.hot_y && s->last_cursor.stream_id)
         return;
     s->last_cursor = c;
+    cursor_vis_update();
     plh_send_event(s->client, PLH_MSG_CAP_CURSOR, &c, sizeof c);
 }
 
@@ -507,6 +533,8 @@ static void stream_close(struct cap_stream *s)
     s->dead = 1;
     can_free = (s->total_enc_refs == 0);
     pthread_mutex_unlock(&cap_export_mu);
+
+    cursor_vis_update();
 
     PLH_INFO(MOD, "stream %u closed (captured %llu sent %llu dropped %llu%s)", s->id,
              (unsigned long long)s->captured, (unsigned long long)s->sent, (unsigned long long)s->dropped,

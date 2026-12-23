@@ -39,24 +39,38 @@ int cap_detect_order(const struct cap_backend_ops **order, int max)
         if (has_word(de, "KDE")) order[n++] = &cap_backend_kwin;
         order[n++] = &cap_backend_portal;
     } else if (!strcmp(kind, "x11")) {
+#ifdef PLH_HAVE_X11
         order[n++] = &cap_backend_x11;
+#else
+        PLH_WARN(MOD, "X11 session detected but X11 capture backend is not compiled in");
+#endif
     } else {
         order[n++] = &cap_backend_kwin;
         order[n++] = &cap_backend_portal;
+#ifdef PLH_HAVE_X11
         order[n++] = &cap_backend_x11;
+#endif
     }
     order[n] = NULL;
-    PLH_INFO(MOD, "session=%s desktop=%s first backend=%s", kind[0] ? kind : "?", de ? de : "?", order[0]->name);
+    PLH_INFO(MOD, "session=%s desktop=%s first backend=%s",
+             kind[0] ? kind : "?", de ? de : "?", n > 0 ? order[0]->name : "none");
     return n;
 }
 
 int cap_outputs_query(struct plh_cap_output *out, int max)
 {
     int n;
-    if (!strcmp(session_kind(), "x11")) n = cap_outputs_query_x11(out, max);
-    else {
+    if (!strcmp(session_kind(), "x11")) {
+#ifdef PLH_HAVE_X11
+        n = cap_outputs_query_x11(out, max);
+#else
+        n = -1;
+#endif
+    } else {
         n = cap_outputs_query_wl(out, max);
+#ifdef PLH_HAVE_X11
         if (n < 0 && getenv("DISPLAY")) n = cap_outputs_query_x11(out, max);
+#endif
     }
     for (int i = 0; i < n; i++)
         if (!strcmp(out[i].name, CAP_VOUT_CONNECTOR)) out[i].flags |= PLH_CAP_OUTPUT_VIRTUAL;
