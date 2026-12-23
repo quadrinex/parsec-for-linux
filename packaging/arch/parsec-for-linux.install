@@ -1,0 +1,36 @@
+_load_uinput() {
+    if command -v modprobe >/dev/null 2>&1; then
+        modprobe uinput >/dev/null 2>&1 || true
+    fi
+}
+
+_reload_udev() {
+    if command -v udevadm >/dev/null 2>&1 && [ -d /sys/class ]; then
+        udevadm control --reload >/dev/null 2>&1 || true
+        udevadm trigger --name-match=uinput >/dev/null 2>&1 || true
+    fi
+}
+
+post_install() {
+    _load_uinput
+    _reload_udev
+    cat <<'EOF'
+==> parsec-for-linux: installed udev rules for /dev/uinput (uaccess).
+==> If input injection does not work outside an active local seat, add your
+==> user to the 'input' group (sudo usermod -aG input "$USER") and log in again.
+EOF
+}
+
+post_upgrade() {
+    _load_uinput
+    _reload_udev
+    cat <<'EOF'
+==> parsec-for-linux: reloaded udev rules for /dev/uinput.
+==> If input injection does not work outside an active local seat, ensure your
+==> user is in the 'input' group (sudo usermod -aG input "$USER").
+EOF
+}
+
+post_remove() {
+    _reload_udev
+}

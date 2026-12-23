@@ -4,10 +4,13 @@ After=graphical-session.target pipewire.service pipewire-pulse.service wireplumb
 PartOf=graphical-session.target
 
 [Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart="@ROOT@/bin/parsec-linux-host" start
+Type=simple
+Environment=PLH_SYSTEMD_SERVICE=1
+ExecStart="@ROOT@/bin/parsec-linux-host" run
 ExecStop="@ROOT@/bin/parsec-linux-host" stop
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=45
 
 [Install]
 WantedBy=graphical-session.target

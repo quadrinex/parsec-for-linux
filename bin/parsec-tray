@@ -9,7 +9,9 @@ and exits. The tray only reads the host state through `parsec-linux-host status`
 """
 import getpass
 import os
+import re
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -17,7 +19,7 @@ sys.path.insert(0, str(ROOT / "runtime"))
 import plhconfig  # noqa: E402
 
 try:
-    from PySide6.QtCore import QPointF, QProcess, QTimer, Qt, QUrl
+    from PySide6.QtCore import QObject, QPointF, QProcess, QTimer, Qt, QUrl, Signal, Slot
     from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
     from PySide6.QtNetwork import QLocalServer, QLocalSocket
     from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFormLayout, QGroupBox, QHBoxLayout,
@@ -25,6 +27,12 @@ try:
 except ImportError:
     sys.stderr.write("parsec-tray needs PySide6 (pacman -S pyside6). The host works without it.\n")
     sys.exit(1)
+
+try:
+    from PySide6.QtDBus import QDBusConnection, QDBusInterface, QDBusMessage
+    HAVE_DBUS = True
+except ImportError:
+    HAVE_DBUS = False
 
 HOST = str(ROOT / "bin" / "parsec-linux-host")
 ICON_NAME = "parsec-for-linux"
@@ -47,6 +55,7 @@ COLORS = {
     "stopped": "#8a8a8a",
     "blocked": "#da4453",
     "degraded": "#f67400",
+    "pending": "#f39c12",
     "ready": "#3daee9",
     "connected": "#27ae60",
     "unknown": "#8a8a8a",
@@ -55,10 +64,215 @@ TEXT = {
     "stopped": "host stopped",
     "blocked": "host blocked (crash counter)",
     "degraded": "host running, some components stopped",
+    "pending": "connection request pending",
     "ready": "host running, no client",
     "connected": "client connected",
     "unknown": "checking...",
 }
+
+_RE_STARTED = re.compile(r"===== Parsec: Started =====")
+_RE_TRYING = re.compile(r"\]\s+(.+?)\s+is trying to connect to your computer\.$")
+_RE_CONNECTED = re.compile(r"\]\s+(.+?)\s+connected\.$")
+_RE_DISCONNECTED = re.compile(r"\]\s+(.+?)\s+disconnected\.$")
+_RE_FAILED = re.compile(r"\]\s+(.+?)\s+failed to connect\s*\([^)]*\)\.$")
+_RE_STUN = re.compile(r"\]\s+STUN reply from\s+")
+PENDING_TIMEOUT_S = 35.0
+
+
+def parse_parsec_log_line(line):
+    """Parses one line from Parsec's log.txt -> (event_kind, peer_name) or None."""
+    s = line.strip()
+    if not s:
+        return None
+    if _RE_STARTED.search(s):
+        return ("started", None)
+    m = _RE_TRYING.search(s)
+    if m:
+        return ("request", m.group(1))
+    m = _RE_FAILED.search(s)
+    if m:
+        return ("failed", m.group(1))
+    m = _RE_DISCONNECTED.search(s)
+    if m:
+        return ("disconnected", m.group(1))
+    m = _RE_CONNECTED.search(s)
+    if m:
+        return ("connected", m.group(1))
+    if _RE_STUN.search(s):
+        return ("stun", None)
+    return None
+
+
+def parsec_log_path():
+    user = os.environ.get("USER") or getpass.getuser()
+    return plhconfig.data_dir() / "prefix/drive_c/users" / user / "AppData/Roaming/Parsec/log.txt"
+
+
+class ParsecLogTailer:
+    """Incrementally tails Parsec's log.txt without re-reading historical entries."""
+
+    def __init__(self, path=None):
+        self.path = Path(path) if path is not None else parsec_log_path()
+        self._ino = None
+        self._offset = 0
+        self._buf = ""
+        self._seek_end()
+
+    def _seek_end(self):
+        try:
+            st = os.stat(self.path)
+            self._ino = st.st_ino
+            self._offset = st.st_size
+            self._buf = ""
+        except OSError:
+            self._ino = None
+            self._offset = 0
+            self._buf = ""
+
+    def poll(self):
+        """Returns a list of newly appended (event_kind, peer) events."""
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            self._ino = None
+            self._offset = 0
+            self._buf = ""
+            return []
+        if self._ino != st.st_ino or st.st_size < self._offset:
+            # File was created, rotated, or truncated: read from start.
+            self._ino = st.st_ino
+            self._offset = 0
+            self._buf = ""
+        if st.st_size == self._offset:
+            return []
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(self._offset)
+                chunk = f.read(min(st.st_size - self._offset, 65536))
+                self._offset += len(chunk)
+        except OSError:
+            return []
+        if not chunk:
+            return []
+        text = self._buf + chunk.decode("utf-8", errors="replace")
+        lines = text.splitlines(keepends=True)
+        if lines and not (lines[-1].endswith("\n") or lines[-1].endswith("\r")):
+            self._buf = lines.pop()
+        else:
+            self._buf = ""
+        events = []
+        for line in lines:
+            ev = parse_parsec_log_line(line)
+            if ev is not None:
+                events.append(ev)
+        return events
+
+
+class ApprovalNotifier(QObject):
+    """Interactive desktop notification (org.freedesktop.Notifications) with Qt fallback."""
+
+    action_triggered = Signal(str)  # "approve", "open", or "ignore"
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._iface = None
+        self._notif_id = 0
+        self._dialog = None
+        if HAVE_DBUS:
+            bus = QDBusConnection.sessionBus()
+            if bus.isConnected():
+                iface = QDBusInterface(
+                    "org.freedesktop.Notifications",
+                    "/org/freedesktop/Notifications",
+                    "org.freedesktop.Notifications",
+                    bus,
+                )
+                if iface.isValid():
+                    self._iface = iface
+                    bus.connect(
+                        "org.freedesktop.Notifications",
+                        "/org/freedesktop/Notifications",
+                        "org.freedesktop.Notifications",
+                        "ActionInvoked",
+                        self._on_action,
+                    )
+                    bus.connect(
+                        "org.freedesktop.Notifications",
+                        "/org/freedesktop/Notifications",
+                        "org.freedesktop.Notifications",
+                        "NotificationClosed",
+                        self._on_closed,
+                    )
+
+    @Slot("uint", str)
+    def _on_action(self, nid, key):
+        if nid == self._notif_id and self._notif_id != 0:
+            self._notif_id = 0
+            self.action_triggered.emit(str(key))
+
+    @Slot("uint", "uint")
+    def _on_closed(self, nid, _reason):
+        if nid == self._notif_id:
+            self._notif_id = 0
+
+    def notify(self, peer):
+        """Shows an interactive approval prompt for `peer`. Returns True if D-Bus handled it."""
+        if self._iface is not None and self._iface.isValid():
+            actions = ["approve", "Approve", "open", "Open Parsec", "ignore", "Ignore"]
+            hints = {"category": "im.received", "desktop-entry": ICON_NAME}
+            reply = self._iface.call(
+                "Notify",
+                "Parsec",
+                int(self._notif_id),
+                ICON_NAME,
+                "Parsec — Connection request",
+                f"{peer} is trying to connect to your computer.",
+                actions,
+                hints,
+                30000,
+            )
+            if reply.type() == QDBusMessage.ReplyMessage and reply.arguments():
+                try:
+                    self._notif_id = int(reply.arguments()[0])
+                    return True
+                except (TypeError, ValueError):
+                    pass
+        # Fallback: non-blocking Qt dialog when D-Bus notifications are unavailable.
+        self.close()
+        box = QMessageBox()
+        box.setWindowTitle("Parsec — Connection request")
+        box.setIcon(QMessageBox.Question)
+        box.setText(f"{peer} is trying to connect to your computer.")
+        btn_approve = box.addButton("Approve", QMessageBox.AcceptRole)
+        btn_open = box.addButton("Open Parsec", QMessageBox.ActionRole)
+        box.addButton("Ignore", QMessageBox.RejectRole)
+        box.setModal(False)
+
+        def on_finished(_result):
+            clicked = box.clickedButton()
+            self._dialog = None
+            if clicked is btn_approve:
+                self.action_triggered.emit("approve")
+            elif clicked is btn_open:
+                self.action_triggered.emit("open")
+            else:
+                self.action_triggered.emit("ignore")
+
+        box.finished.connect(on_finished)
+        self._dialog = box
+        box.show()
+        box.raise_()
+        box.activateWindow()
+        return False
+
+    def close(self):
+        if self._notif_id and self._iface is not None and self._iface.isValid():
+            self._iface.call("CloseNotification", int(self._notif_id))
+            self._notif_id = 0
+        if self._dialog is not None:
+            dlg = self._dialog
+            self._dialog = None
+            dlg.close()
 
 
 def parse_status(text):
@@ -78,7 +292,7 @@ def parse_status(text):
     return comp, client
 
 
-def overall(comp, client, enabled):
+def overall(comp, client, enabled, pending=False):
     if not comp:
         return "unknown"
     if comp.get("parsecd") == "blocked":
@@ -88,6 +302,8 @@ def overall(comp, client, enabled):
     wanted = [n for n, _l in COMPONENTS if enabled.get(OPTIONAL.get(n, ""), "1") == "1"]
     if any(comp.get(n) is not True for n in wanted):
         return "degraded"
+    if pending:
+        return "pending"
     return "connected" if client else "ready"
 
 
@@ -290,12 +506,18 @@ class Tray:
         self.state = "unknown"
         self.components = {}
         self.client = False
+        self.pending_peer = None
+        self.pending_since = 0.0
         self.settings = None
         self.proc = None
         self.stop_proc = None
         self.stop_timer = None
         self.stopping = False
         self.first = True
+
+        self.log_tailer = ParsecLogTailer()
+        self.notifier = ApprovalNotifier()
+        self.notifier.action_triggered.connect(self.on_approval_action)
 
         self.tray = QSystemTrayIcon(status_icon("unknown"))
         self.tray.setToolTip("Parsec")
@@ -304,6 +526,12 @@ class Tray:
         self.title.setEnabled(False)
         menu.addAction(self.title)
         menu.addSeparator()
+        self.approve_action = menu.addAction("Approve connection")
+        self.approve_action.triggered.connect(self.approve_pending)
+        self.approve_action.setVisible(False)
+        self.kick_action = menu.addAction("Kick connected guests")
+        self.kick_action.triggered.connect(self.kick_guests)
+        self.kick_action.setVisible(False)
         for text, fn in (("Open Parsec", lambda: run_host("open")), ("Settings...", self.show_settings),
                          ("Restart host", self.restart), ("Quit (stops the host)", self.quit)):
             a = menu.addAction(text)
@@ -316,6 +544,10 @@ class Tray:
         self.poll_watchdog = QTimer()
         self.poll_watchdog.setSingleShot(True)
         self.poll_watchdog.timeout.connect(self.poll_timeout)
+
+        self.log_timer = QTimer()
+        self.log_timer.timeout.connect(self.poll_parsec_log)
+        self.log_timer.start(500)
 
         self.timer = QTimer()
         self.timer.timeout.connect(self.poll)
@@ -361,6 +593,66 @@ class Tray:
         self.proc = None
         proc.deleteLater()
 
+    def _apply_state(self):
+        enabled = plhconfig.effective()
+        state = overall(self.components, self.client, enabled, pending=bool(self.pending_peer))
+        if state != self.state:
+            self.state = state
+            self.tray.setIcon(status_icon(state))
+        if self.pending_peer:
+            label = f"Parsec: {self.pending_peer} wants to connect"
+            self.approve_action.setText(f"Approve {self.pending_peer}")
+            self.approve_action.setVisible(True)
+        else:
+            label = f"Parsec: {TEXT[state]}"
+            self.approve_action.setVisible(False)
+        self.kick_action.setVisible(bool(self.client))
+        self.title.setText(label)
+        self.tray.setToolTip(label)
+        if self.settings is not None and self.settings.isVisible():
+            self.settings.refresh()
+
+    def clear_pending(self):
+        if self.pending_peer is None:
+            return
+        self.pending_peer = None
+        self.pending_since = 0.0
+        self.notifier.close()
+        self._apply_state()
+
+    def approve_pending(self):
+        run_host("approve")
+        self.clear_pending()
+
+    def kick_guests(self):
+        if self.confirm_cut("Kicking connected guests"):
+            run_host("kick")
+
+    def on_approval_action(self, action):
+        if action == "approve":
+            self.approve_pending()
+        elif action == "open":
+            run_host("open")
+            self.clear_pending()
+        else:
+            self.clear_pending()
+
+    def poll_parsec_log(self):
+        if self.stopping:
+            return
+        events = self.log_tailer.poll()
+        for kind, peer in events:
+            if kind == "request":
+                self.pending_peer = peer
+                self.pending_since = time.monotonic()
+                self._apply_state()
+                self.notifier.notify(peer)
+            elif kind in ("connected", "failed", "started", "stun"):
+                if kind in ("started", "stun") or peer == self.pending_peer:
+                    self.clear_pending()
+        if self.pending_peer and (time.monotonic() - self.pending_since) > PENDING_TIMEOUT_S:
+            self.clear_pending()
+
     def polled(self, proc):
         if proc is not self.proc:
             return
@@ -370,7 +662,7 @@ class Tray:
         proc.deleteLater()
         comp, client = parse_status(text)
         enabled = plhconfig.effective()
-        state = overall(comp, client, enabled)
+        state = overall(comp, client, enabled, pending=bool(self.pending_peer))
         if state != "unknown":
             if not self.first and client != self.client:
                 self.tray.showMessage("Parsec", "A client connected." if client else "The client disconnected.",
@@ -378,13 +670,7 @@ class Tray:
             self.first = False
             self.client = client
         self.components = comp
-        if state != self.state:
-            self.state = state
-            self.tray.setIcon(status_icon(state))
-        self.title.setText(f"Parsec: {TEXT[state]}")
-        self.tray.setToolTip(f"Parsec: {TEXT[state]}")
-        if self.settings is not None and self.settings.isVisible():
-            self.settings.refresh()
+        self._apply_state()
 
     def show_settings(self):
         if self.settings is None:
@@ -414,8 +700,10 @@ class Tray:
             return
         self.stopping = True
         self.timer.stop()
+        self.log_timer.stop()
         self.retry.stop()
         self.poll_watchdog.stop()
+        self.notifier.close()
         if self.proc is not None:
             self.proc.kill()
             self.proc.deleteLater()

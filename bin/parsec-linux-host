@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Starts, stops and describes the Parsec host under Wine.
-# Usage : parsec-linux-host start|stop|restart|status|open|config|tray|enable|disable|launcher add|remove
+# Usage : parsec-linux-host start|stop|restart|run|status|open|approve|kick|config|tray|enable|disable|launcher add|remove
 set -u
 ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 UNIT=parsec-linux-host.service
@@ -15,6 +15,7 @@ LOCKFILE="${XDG_RUNTIME_DIR:-/tmp}/plh-host-$UID_CUR.lock"
 . "$ROOT/runtime/env.sh"
 . "$ROOT/runtime/bridge-pid.sh"
 LOG="$WINEPREFIX/drive_c/users/${USER:-$(id -un)}/AppData/Roaming/Parsec/log.txt"
+STOPPING_FILE="$PLH_TRACES/host-stopping"
 
 running() { pgrep -u "$UID_CUR" -f 'parsecd\.exe' >/dev/null; }
 
@@ -80,12 +81,14 @@ with_host_lock() {
 start() {
     ensure_tray
     if running; then echo "already running"; return 0; fi
+    mkdir -p "$PLH_TRACES" 2>/dev/null || true
+    rm -f "$STOPPING_FILE"
     wait_for_screens
     local layout
     layout="$(screen_layout)"
     [ -z "$layout" ] || printf '%s\n' "$layout" >"$PLH_TRACES/screen-layout"
     if ! pgrep -u "$UID_CUR" -f 'parsec-linux-host[ ]watch' >/dev/null; then
-        nohup "$0" watch >/dev/null 2>&1 </dev/null &
+        env -u INVOCATION_ID -u PLH_SYSTEMD_SERVICE nohup "$0" watch >/dev/null 2>&1 </dev/null &
     fi
     "$ROOT/runtime/run-parsec.sh" --full || return $?
     if [ "${PLH_SHOW_WINDOW:-0}" != 1 ]; then
@@ -130,6 +133,8 @@ crash_blocked() {
 }
 
 stop() {
+    mkdir -p "$PLH_TRACES" 2>/dev/null || true
+    : > "$STOPPING_FILE"
     local age i hpid
     for i in $(seq 30); do
         age="$(parsec_age)" || break
@@ -173,6 +178,99 @@ restart() {
     start
 }
 
+host_service_active() {
+    command -v systemctl >/dev/null 2>&1 || return 1
+    systemctl --user is-active --quiet "$UNIT" 2>/dev/null
+}
+
+in_host_service() {
+    [ "${PLH_SYSTEMD_SERVICE:-0}" = 1 ] && return 0
+    [ -n "${INVOCATION_ID:-}" ] || return 1
+    local svc_inv
+    svc_inv="$(systemctl --user show -p InvocationID --value "$UNIT" 2>/dev/null || true)"
+    [ -n "$svc_inv" ] && [ "$svc_inv" = "$INVOCATION_ID" ]
+}
+
+# Foreground supervisor for systemd (Type=simple). Starts the host, monitors
+# plh-bridge and parsecd.exe liveness, and exits non-zero on unexpected exit so
+# systemd Restart=on-failure restarts the service cleanly.
+run_foreground() {
+    local stop_requested=0 sleep_pid="" check_bridge=0 i
+    [ -x "$ROOT/build/bridge/plh-bridge" ] && check_bridge=1
+
+    on_term() {
+        stop_requested=1
+        [ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null || true
+    }
+    trap on_term TERM INT
+
+    PLH_SYSTEMD_SERVICE=1 with_host_lock start || return $?
+
+    if ! pgrep -u "$UID_CUR" -f 'parsec-linux-host[ ]watch' >/dev/null; then
+        env -u INVOCATION_ID -u PLH_SYSTEMD_SERVICE nohup "$0" watch >/dev/null 2>&1 </dev/null &
+    fi
+
+    for i in $(seq 15); do
+        [ "$stop_requested" = 0 ] || break
+        if [ -f "$STOPPING_FILE" ]; then return 0; fi
+        if running && { [ "$check_bridge" = 0 ] || plh_host_bridge_pid >/dev/null; }; then
+            break
+        fi
+        sleep 1 &
+        sleep_pid=$!
+        wait "$sleep_pid" 2>/dev/null || true
+        sleep_pid=""
+    done
+
+    if [ "$stop_requested" != 0 ]; then
+        PLH_SYSTEMD_SERVICE=1 with_host_lock stop
+        return 0
+    fi
+    if [ -f "$STOPPING_FILE" ]; then
+        return 0
+    fi
+    if [ "$check_bridge" = 1 ] && ! plh_host_bridge_pid >/dev/null; then
+        echo "parsec-linux-host: plh-bridge failed to start; cleaning up" >&2
+        PLH_SYSTEMD_SERVICE=1 with_host_lock stop
+        return 1
+    fi
+    if ! running; then
+        echo "parsec-linux-host: parsecd.exe failed to start; cleaning up" >&2
+        PLH_SYSTEMD_SERVICE=1 with_host_lock stop
+        return 1
+    fi
+
+    while [ "$stop_requested" = 0 ]; do
+        sleep 2 &
+        sleep_pid=$!
+        wait "$sleep_pid" 2>/dev/null || true
+        sleep_pid=""
+        [ "$stop_requested" = 0 ] || break
+        if [ -f "$STOPPING_FILE" ]; then
+            return 0
+        fi
+        if [ "$check_bridge" = 1 ] && ! plh_host_bridge_pid >/dev/null; then
+            if [ -f "$STOPPING_FILE" ] || [ "$stop_requested" != 0 ]; then
+                return 0
+            fi
+            echo "parsec-linux-host: plh-bridge exited unexpectedly; cleaning up" >&2
+            PLH_SYSTEMD_SERVICE=1 with_host_lock stop
+            return 1
+        fi
+        if ! running; then
+            if [ -f "$STOPPING_FILE" ] || [ "$stop_requested" != 0 ]; then
+                return 0
+            fi
+            echo "parsec-linux-host: parsecd.exe exited unexpectedly; cleaning up" >&2
+            PLH_SYSTEMD_SERVICE=1 with_host_lock stop
+            return 1
+        fi
+    done
+
+    PLH_SYSTEMD_SERVICE=1 with_host_lock stop
+    return 0
+}
+
 status() {
     local rc=0 name pat
     for name in parsecd plh-bridge plh-input-hook plh-pad-relay plh-clipd plh-clipsync layout-watch; do
@@ -187,6 +285,14 @@ status() {
         esac
         if [ "$name" = parsecd ] && pgrep -u "$UID_CUR" -f "$pat" >/dev/null && crash_blocked; then
             printf '%-16s blocked (crash counter, see README)\n' "$name"; rc=3; continue
+        fi
+        if [ "$name" = plh-clipd ] && [ "${PLH_CLIP_LEGACY:-0}" != 1 ]; then
+            if plh_host_bridge_pid >/dev/null || pgrep -u "$UID_CUR" -f "$pat" >/dev/null; then
+                printf '%-16s running\n' "$name"
+            else
+                printf '%-16s stopped\n' "$name"; rc=3
+            fi
+            continue
         fi
         if { [ "$name" = plh-bridge ] && plh_host_bridge_pid >/dev/null; } ||
            { [ "$name" != plh-bridge ] && pgrep -u "$UID_CUR" -f "$pat" >/dev/null; }; then printf '%-16s running\n' "$name"
@@ -239,6 +345,21 @@ open_parsec() {
     echo "the Parsec window did not appear" >&2
     command -v notify-send >/dev/null && notify-send -a Parsec "Parsec" "The Parsec window did not appear. See $PLH_TRACES." || true
     return 1
+}
+
+# Injects a local Parsec host hotkey inside the Wine prefix (tagged so plh-input-hook does not forward it to Linux).
+send_parsec_hotkey() {
+    local combo=$1 winctl
+    if ! running; then
+        echo "parsec-linux-host: parsecd.exe is not running" >&2
+        return 1
+    fi
+    winctl="$(winctl_exe)"
+    if [ ! -f "$winctl" ]; then
+        echo "parsec-linux-host: winctl.exe not found" >&2
+        return 1
+    fi
+    WINEDEBUG=-all "$WINE" "$winctl" hotkey "$combo" >/dev/null
 }
 
 # parsec-tray is a single instance: if a tray is running it only opens the window there.
@@ -312,11 +433,24 @@ launcher() {
 
 case "${1:-}" in
     start) with_host_lock start ;;
-    stop) with_host_lock stop ;;
-    restart) with_host_lock restart ;;
+    stop)
+        if [ -z "${PLH_HOST_LOCK_HELD:-}" ] && ! in_host_service && host_service_active; then
+            exec systemctl --user stop "$UNIT"
+        fi
+        with_host_lock stop
+        ;;
+    restart)
+        if [ -z "${PLH_HOST_LOCK_HELD:-}" ] && ! in_host_service && host_service_active; then
+            exec systemctl --user restart "$UNIT"
+        fi
+        with_host_lock restart
+        ;;
+    run) run_foreground ;;
     status) status ;;
     watch) watch_screens ;;
     open) open_parsec ;;
+    approve) send_parsec_hotkey "${PLH_APPROVE_HOTKEY:-ctrl+f1}" ;;
+    kick) send_parsec_hotkey "${PLH_KICK_HOTKEY:-ctrl+f3}" ;;
     tray) ensure_tray ;;
     launcher) launcher "${2:-}" ;;
     enable)
@@ -335,5 +469,5 @@ case "${1:-}" in
         systemctl --user daemon-reload
         ;;
     config|ui|gui) open_config ;;
-    *) echo "usage : $0 start|stop|restart|status|open|config|tray|enable|disable|launcher add|remove" >&2; exit 2 ;;
+    *) echo "usage : $0 start|stop|restart|run|status|open|approve|kick|config|tray|enable|disable|launcher add|remove" >&2; exit 2 ;;
 esac
