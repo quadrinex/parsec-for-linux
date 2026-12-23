@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT / "runtime"))
 import plhconfig  # noqa: E402
 
 try:
-    from PySide6.QtCore import QObject, QPointF, QProcess, QTimer, Qt, QUrl, Signal, Slot
+    from PySide6.QtCore import QObject, QPointF, QProcess, QTimer, Qt, QUrl, SLOT, Signal, Slot
     from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
     from PySide6.QtNetwork import QLocalServer, QLocalSocket
     from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFormLayout, QGroupBox, QHBoxLayout,
@@ -179,30 +179,36 @@ class ApprovalNotifier(QObject):
         self._notif_id = 0
         self._dialog = None
         if HAVE_DBUS:
-            bus = QDBusConnection.sessionBus()
-            if bus.isConnected():
-                iface = QDBusInterface(
-                    "org.freedesktop.Notifications",
-                    "/org/freedesktop/Notifications",
-                    "org.freedesktop.Notifications",
-                    bus,
-                )
-                if iface.isValid():
-                    self._iface = iface
-                    bus.connect(
+            try:
+                bus = QDBusConnection.sessionBus()
+                if bus.isConnected():
+                    iface = QDBusInterface(
                         "org.freedesktop.Notifications",
                         "/org/freedesktop/Notifications",
                         "org.freedesktop.Notifications",
-                        "ActionInvoked",
-                        self._on_action,
+                        bus,
                     )
-                    bus.connect(
-                        "org.freedesktop.Notifications",
-                        "/org/freedesktop/Notifications",
-                        "org.freedesktop.Notifications",
-                        "NotificationClosed",
-                        self._on_closed,
-                    )
+                    if iface.isValid():
+                        self._iface = iface
+                        bus.connect(
+                            "org.freedesktop.Notifications",
+                            "/org/freedesktop/Notifications",
+                            "org.freedesktop.Notifications",
+                            "ActionInvoked",
+                            self,
+                            SLOT("_on_action(uint,QString)"),
+                        )
+                        bus.connect(
+                            "org.freedesktop.Notifications",
+                            "/org/freedesktop/Notifications",
+                            "org.freedesktop.Notifications",
+                            "NotificationClosed",
+                            self,
+                            SLOT("_on_closed(uint,uint)"),
+                        )
+            except Exception as e:
+                sys.stderr.write(f"parsec-tray: D-Bus notifications unavailable: {e}\n")
+                self._iface = None
 
     @Slot("uint", str)
     def _on_action(self, nid, key):
