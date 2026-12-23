@@ -86,4 +86,28 @@ struct plh_config {
 };
 extern struct plh_config plh_cfg;
 
+/* ---- capture <-> encode zero-copy / direct handoff (within plh-bridge) ---- */
+struct plh_cap_frame_view {
+    int            is_dmabuf;   /* 1 = DMA-BUF in fd[0..num_planes-1]; 0 = CPU SHM in cpu_ptr */
+    uint32_t       drm_fourcc;
+    uint32_t       width, height;
+    uint64_t       modifier;
+    int            num_planes;
+    int            fd[4];       /* dup'd fds owned by view (closed by plh_cap_release_frame) */
+    uint32_t       offset[4];
+    uint32_t       pitch[4];
+    uint64_t       obj_size[4];
+    uint64_t       buf_key;     /* stable buffer identity for encoder surface cache */
+    const uint8_t *cpu_ptr;     /* valid until plh_cap_release_frame() when !is_dmabuf */
+    uint32_t       cpu_stride;
+    void          *internal_ref;
+};
+/* Thread-safe: may be called from an encode worker thread. Returns 0 on success, -1 if unavailable. */
+int  plh_cap_acquire_frame(uint64_t frame_id, struct plh_cap_frame_view *out);
+void plh_cap_release_frame(struct plh_cap_frame_view *v);
+
+/* ---- capture <-> input cached Wayland outputs (non-blocking, within plh-bridge) ---- */
+/* Returns count >= 0 of cached outputs from persistent Wayland watcher, or -1 if unavailable. */
+int  plh_cap_get_outputs_cached(struct plh_cap_output *out, int max);
+
 #endif

@@ -47,7 +47,9 @@
 #define PLH_PORT_FILE      "port"                 /* ASCII text : "47123\n" */
 #define PLH_TOKEN_FILE     "token"                /* 32 binary bytes */
 
-#if defined(__GNUC__) || defined(__clang__)
+#ifdef __cplusplus
+#define PLH_STATIC_ASSERT(c, m) static_assert(c, m)
+#elif (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L) || defined(__GNUC__) || defined(__clang__)
 #define PLH_STATIC_ASSERT(c, m) _Static_assert(c, m)
 #else
 #define PLH_STATIC_ASSERT(c, m)
@@ -132,10 +134,12 @@ struct plh_error {
     uint16_t reserved;
     char     message[128];
 };
+PLH_STATIC_ASSERT(sizeof(struct plh_error) == 136, "error");
 
 struct plh_pong {
     uint64_t daemon_time_ns;            /* CLOCK_MONOTONIC */
 };
+PLH_STATIC_ASSERT(sizeof(struct plh_pong) == 8, "pong");
 
 /* ---- pixel formats (shared by capture/encode) ---- */
 enum plh_pixel_format {

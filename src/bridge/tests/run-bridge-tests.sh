@@ -8,7 +8,8 @@ set -u
 B=${1:?build directory}
 T=$(mktemp -d /tmp/plh-bridge-test.XXXXXX)
 RD=$T/rt; mkdir -m 700 "$RD"
-export WINEPREFIX=${WINEPREFIX:-/tmp/plh-capture/wpfx-test} WINEDEBUG=-all
+export WINEPREFIX=${WINEPREFIX:-$T/wpfx-test} WINEDEBUG=-all
+[ -d "$WINEPREFIX" ] || { mkdir -p "$(dirname "$WINEPREFIX")"; wineboot -i > /dev/null 2>&1; }
 n=0; fail=0
 ok()  { n=$((n+1)); echo "ok $n - $1"; }
 nok() { n=$((n+1)); fail=$((fail+1)); echo "not ok $n - $1"; [ $# -gt 1 ] && sed 's/^/# /' "$2"; }

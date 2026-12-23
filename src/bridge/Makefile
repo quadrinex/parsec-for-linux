@@ -24,7 +24,11 @@ PKG_LIBS   := $(if $(SERVICE_PKGS),$(shell pkg-config --libs $(sort $(SERVICE_PK
 vpath %.xml $(sort $(dir $(addprefix $(ROOT)/,$(SERVICE_WL_PROTOCOLS))))
 
 CLIENT := $(ROOT)/src/bridge/client/plh_client.c
-HDRS := $(wildcard $(ROOT)/src/bridge/*.h $(ROOT)/src/bridge/proto/*.h $(ROOT)/src/bridge/client/*.h $(ROOT)/src/*/cap_internal.h)
+HDRS := $(wildcard $(ROOT)/src/bridge/*.h $(ROOT)/src/bridge/proto/*.h $(ROOT)/src/bridge/client/*.h $(ROOT)/src/*/cap_internal.h) \
+	$(ROOT)/src/encode/proto/plh_proto_encode.h \
+	$(ROOT)/src/encode/include/plh_enc.h \
+	$(ROOT)/src/encode/plh_enc_internal.h \
+	$(ROOT)/src/encode/bitstream/plh_hdr.h
 
 all: $(B)/plh-bridge $(B)/plh-captest $(B)/plh-captest.exe $(B)/proto-sizes $(B)/proto-sizes.exe $(B)/afunix-probe.exe $(B)/vout-probe $(B)/plh-vout-test dxgi-proxy
 

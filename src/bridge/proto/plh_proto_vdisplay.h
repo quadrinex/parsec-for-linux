@@ -48,6 +48,7 @@ struct plh_vout_ref {
     uint32_t output_id;
     uint32_t reserved;
 };
+PLH_STATIC_ASSERT(sizeof(struct plh_vout_ref) == 8, "vout_ref");
 
 #define PLH_DS_OFFER   0x1  /* PLH_VIRTUAL_DISPLAY=1 */
 #define PLH_DS_AUTO    0x2  /* PLH_VIRTUAL_DISPLAY_AUTO=1 */
@@ -73,10 +74,13 @@ struct plh_redirect {
     struct plh_rect from;        /* Windows rect (Parsec's output rect, Windows coordinates) */
     struct plh_rect to;          /* KWin rect */
 };
+PLH_STATIC_ASSERT(sizeof(struct plh_redirect) == 32, "redirect");
+
 struct plh_input_redirect_hdr {
     uint32_t count;
     uint32_t reserved;
     /* struct plh_redirect r[count]; */
 };
+PLH_STATIC_ASSERT(sizeof(struct plh_input_redirect_hdr) == 8, "input_redirect_hdr");
 
 #endif

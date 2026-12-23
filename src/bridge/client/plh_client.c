@@ -4,6 +4,7 @@
 #endif
 #include "plh_client.h"
 
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +35,7 @@ static int cond_wait_ms(cond_t *c, lock_t *l, int ms)
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -84,7 +86,7 @@ struct plh_conn {
     sock_t       s;
     int          tcp;
     lock_t       send_lock;
-    lock_t       state_lock;   /* pending[], reading, dead */
+    lock_t       state_lock;   /* pending[], reading, dead, cb, cb_user */
     cond_t       cond;
     uint32_t     next_seq;
     struct pending *pending[MAX_PENDING];
@@ -97,6 +99,8 @@ struct plh_conn {
     uint32_t     rcap;
 #ifdef _WIN32
     HANDLE       thread;
+    DWORD        thread_id;
+    int          wsa_started;
 #else
     pthread_t    thread;
 #endif
@@ -105,11 +109,25 @@ struct plh_conn {
 uint64_t plh_client_now_ns(void)
 {
 #ifdef _WIN32
-    static LARGE_INTEGER f;
+    static volatile LONG64 freq;
+    LONG64 f = InterlockedCompareExchange64(&freq, 0, 0);
+    if (!f) {
+        LARGE_INTEGER li;
+        if (!QueryPerformanceFrequency(&li) || li.QuadPart <= 0) return 0;
+        InterlockedExchange64(&freq, li.QuadPart);
+        f = li.QuadPart;
+    }
     LARGE_INTEGER t;
-    if (!f.QuadPart) QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&t);
-    return (uint64_t)((double)t.QuadPart * 1e9 / (double)f.QuadPart);
+    uint64_t ticks = (uint64_t)t.QuadPart;
+    uint64_t uf = (uint64_t)f;
+    uint64_t sec = ticks / uf;
+    uint64_t rem = ticks % uf;
+#ifdef __SIZEOF_INT128__
+    return sec * 1000000000ull + (uint64_t)(((__uint128_t)rem * 1000000000ull) / uf);
+#else
+    return sec * 1000000000ull + (rem * 1000000000ull) / uf;
+#endif
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -121,21 +139,26 @@ uint64_t plh_client_now_ns(void)
 static int bridge_dir(char *out, size_t cap)
 {
     const char *d = getenv("PLH_BRIDGE_DIR");
-    if (d && *d) { snprintf(out, cap, "%s", d); return 0; }
+    if (d && *d) {
+        int n = snprintf(out, cap, "%s", d);
+        return (n < 0 || (size_t)n >= cap) ? -1 : 0;
+    }
     const char *x = getenv("XDG_RUNTIME_DIR");
     /* Wine renames XDG_* to WINE_HOST_XDG_* in the Windows environment (observed, Wine 11.20) */
     if (!x || !*x) x = getenv("WINE_HOST_XDG_RUNTIME_DIR");
     if (!x || !*x) return -1;
-    snprintf(out, cap, "%s/%s", x, PLH_RUNTIME_SUBDIR);
-    return 0;
+    int n = snprintf(out, cap, "%s/%s", x, PLH_RUNTIME_SUBDIR);
+    return (n < 0 || (size_t)n >= cap) ? -1 : 0;
 }
 
 #ifdef _WIN32
 /* "/run/user/1000/x" -> "Z:\run\user\1000\x" */
-static void unix_to_dos(const char *u, char *out, size_t cap)
+static int unix_to_dos(const char *u, char *out, size_t cap)
 {
-    snprintf(out, cap, "Z:%s", u);
+    int n = snprintf(out, cap, "Z:%s", u);
+    if (n < 0 || (size_t)n >= cap) return -1;
     for (char *p = out; *p; p++) if (*p == '/') *p = '\\';
+    return 0;
 }
 #endif
 
@@ -143,22 +166,38 @@ static int read_small_file(const char *unix_path, void *buf, size_t cap, size_t 
 {
 #ifdef _WIN32
     char dos[600];
-    unix_to_dos(unix_path, dos, sizeof dos);
+    if (unix_to_dos(unix_path, dos, sizeof dos) < 0) return -1;
     HANDLE h = CreateFileA(dos, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                            OPEN_EXISTING, 0, NULL);
     if (h == INVALID_HANDLE_VALUE) return -1;
-    DWORD n = 0;
-    BOOL ok = ReadFile(h, buf, (DWORD)cap, &n, NULL);
+    size_t total = 0;
+    while (total < cap) {
+        DWORD n = 0;
+        if (!ReadFile(h, (uint8_t *)buf + total, (DWORD)(cap - total), &n, NULL)) {
+            CloseHandle(h);
+            return -1;
+        }
+        if (n == 0) break;
+        total += n;
+    }
     CloseHandle(h);
-    if (!ok) return -1;
-    *len = n;
+    *len = total;
 #else
-    int fd = open(unix_path, O_RDONLY | O_CLOEXEC);
+    int fd = open(unix_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return -1;
-    ssize_t n = read(fd, buf, cap);
+    size_t total = 0;
+    while (total < cap) {
+        ssize_t n = read(fd, (uint8_t *)buf + total, cap - total);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (n == 0) break;
+        total += (size_t)n;
+    }
     close(fd);
-    if (n < 0) return -1;
-    *len = (size_t)n;
+    *len = total;
 #endif
     return 0;
 }
@@ -218,12 +257,20 @@ static int wait_readable(sock_t s, int ms)
 
 static int send_msg(struct plh_conn *c, uint16_t type, uint32_t seq, const void *p, uint32_t len)
 {
+    if (len > PLH_MAX_PAYLOAD || (len > 0 && !p)) return PLH_E_INVAL;
     struct plh_msg_hdr h = { PLH_PROTO_MAGIC, type, 0, len, seq };
     lock(&c->send_lock);
     int r = send_all(c->s, &h, sizeof h);
     if (!r && len) r = send_all(c->s, p, len);
     unlock(&c->send_lock);
-    return r ? PLH_E_IO : PLH_OK;
+    if (r) {
+        lock(&c->state_lock);
+        c->dead = 1;
+        cond_broadcast(&c->cond);
+        unlock(&c->state_lock);
+        return PLH_E_IO;
+    }
+    return PLH_OK;
 }
 
 /* reads a full message into c->rbuf (called by a single reader at a time) */
@@ -244,8 +291,8 @@ static int read_msg(struct plh_conn *c, struct plh_msg_hdr *h)
 /* dispatches a message that was read; called WITHOUT state_lock */
 static void deliver(struct plh_conn *c, const struct plh_msg_hdr *h)
 {
+    lock(&c->state_lock);
     if ((h->flags & PLH_F_REPLY) && h->seq) {
-        lock(&c->state_lock);
         for (int i = 0; i < MAX_PENDING; i++) {
             struct pending *p = c->pending[i];
             if (p && p->seq == h->seq && !p->done) {
@@ -264,9 +311,11 @@ static void deliver(struct plh_conn *c, const struct plh_msg_hdr *h)
                 return;
             }
         }
-        unlock(&c->state_lock);
     }
-    if (c->cb) c->cb(c->cb_user, h, c->rbuf);
+    plh_event_cb cb = c->cb;
+    void *cb_user = c->cb_user;
+    unlock(&c->state_lock);
+    if (cb) cb(cb_user, h, c->rbuf);
 }
 
 /* ------------------------------------------------------------------ reader */
@@ -284,11 +333,13 @@ static void *reader_main(void *arg)
     }
     lock(&c->state_lock);
     c->dead = 1;
+    plh_event_cb cb = c->cb;
+    void *cb_user = c->cb_user;
     cond_broadcast(&c->cond);
     unlock(&c->state_lock);
-    if (c->cb) {
+    if (cb) {
         struct plh_msg_hdr h = { PLH_PROTO_MAGIC, PLH_MSG_BYE, PLH_F_EVENT, 0, 0 };
-        c->cb(c->cb_user, &h, NULL); /* signals the disconnection */
+        cb(cb_user, &h, NULL); /* signals the disconnection */
     }
     return 0;
 }
@@ -296,14 +347,35 @@ static void *reader_main(void *arg)
 int plh_conn_start_reader(struct plh_conn *c)
 {
     lock(&c->state_lock);
+    if (c->dead) { unlock(&c->state_lock); return PLH_E_IO; }
     if (c->reader_thread || c->reading) { unlock(&c->state_lock); return PLH_E_BUSY; }
     c->reader_thread = 1;
     unlock(&c->state_lock);
 #ifdef _WIN32
-    c->thread = CreateThread(NULL, 0, reader_main, c, 0, NULL);
-    if (!c->thread) { c->reader_thread = 0; return PLH_E_NOMEM; }
+    DWORD tid = 0;
+    HANDLE th = CreateThread(NULL, 0, reader_main, c, 0, &tid);
+    lock(&c->state_lock);
+    if (!th) {
+        c->reader_thread = 0;
+        cond_broadcast(&c->cond);
+        unlock(&c->state_lock);
+        return PLH_E_NOMEM;
+    }
+    c->thread = th;
+    c->thread_id = tid;
+    unlock(&c->state_lock);
 #else
-    if (pthread_create(&c->thread, NULL, reader_main, c)) { c->reader_thread = 0; return PLH_E_NOMEM; }
+    pthread_t th;
+    if (pthread_create(&th, NULL, reader_main, c) != 0) {
+        lock(&c->state_lock);
+        c->reader_thread = 0;
+        cond_broadcast(&c->cond);
+        unlock(&c->state_lock);
+        return PLH_E_NOMEM;
+    }
+    lock(&c->state_lock);
+    c->thread = th;
+    unlock(&c->state_lock);
 #endif
     return PLH_OK;
 }
@@ -313,8 +385,10 @@ int plh_conn_is_tcp(const struct plh_conn *c) { return c->tcp; }
 
 void plh_conn_set_event_cb(struct plh_conn *c, plh_event_cb cb, void *user)
 {
+    lock(&c->state_lock);
     c->cb = cb;
     c->cb_user = user;
+    unlock(&c->state_lock);
 }
 
 int plh_conn_send(struct plh_conn *c, uint16_t type, const void *payload, uint32_t len)
@@ -346,7 +420,8 @@ int plh_conn_request(struct plh_conn *c, uint16_t type, const void *req, uint32_
         if (timeout_ms >= 0) {
             uint64_t now = plh_client_now_ns();
             if (now >= deadline) { r = PLH_E_AGAIN; break; }
-            left = (int)((deadline - now) / 1000000ull) + 1;
+            uint64_t rem_ms = (deadline - now) / 1000000ull + 1;
+            left = rem_ms > (uint64_t)INT_MAX ? INT_MAX : (int)rem_ms;
         }
         if (c->reader_thread || c->reading) {
             cond_wait_ms(&c->cond, &c->state_lock, left);
@@ -380,14 +455,27 @@ int plh_conn_request(struct plh_conn *c, uint16_t type, const void *req, uint32_
 int plh_conn_poll(struct plh_conn *c, int timeout_ms)
 {
     lock(&c->state_lock);
-    if (c->reader_thread || c->reading || c->dead) { unlock(&c->state_lock); return c->dead ? PLH_E_IO : PLH_E_BUSY; }
+    if (c->reader_thread || c->reading || c->dead) {
+        int dead = c->dead;
+        unlock(&c->state_lock);
+        return dead ? PLH_E_IO : PLH_E_BUSY;
+    }
     c->reading = 1;
     unlock(&c->state_lock);
     int count = 0, rr = PLH_OK;
-    uint64_t deadline = plh_client_now_ns() + (uint64_t)(timeout_ms < 0 ? 0 : timeout_ms) * 1000000ull;
+    uint64_t deadline = timeout_ms < 0 ? 0 : plh_client_now_ns() + (uint64_t)timeout_ms * 1000000ull;
     for (;;) {
-        uint64_t now = plh_client_now_ns();
-        int left = timeout_ms < 0 ? -1 : (now >= deadline ? 0 : (int)((deadline - now) / 1000000ull));
+        int left = -1;
+        if (timeout_ms >= 0) {
+            uint64_t now = plh_client_now_ns();
+            if (count > 0 && now >= deadline) break;
+            if (now >= deadline) {
+                left = 0;
+            } else {
+                uint64_t rem_ms = (deadline - now) / 1000000ull;
+                left = rem_ms > (uint64_t)INT_MAX ? INT_MAX : (int)rem_ms;
+            }
+        }
         int w = wait_readable(c->s, count ? 0 : left);
         if (w <= 0) { if (w < 0) rr = PLH_E_IO; break; }
         struct plh_msg_hdr h;
@@ -416,6 +504,15 @@ void plh_conn_log(struct plh_conn *c, const char *fmt, ...)
     send_msg(c, PLH_MSG_LOG, 0, buf, (uint32_t)n);
 }
 
+static void wipe_mem(void *p, size_t n)
+{
+#ifdef _WIN32
+    SecureZeroMemory(p, n);
+#else
+    explicit_bzero(p, n);
+#endif
+}
+
 int plh_conn_open(struct plh_conn **out, uint32_t client_kind, const char *name, struct plh_hello_reply *reply_out)
 {
     char dir[400], path[512];
@@ -432,29 +529,41 @@ int plh_conn_open(struct plh_conn **out, uint32_t client_kind, const char *name,
     lock_init(&c->state_lock);
     cond_init(&c->cond);
 
+    int r = PLH_E_IO;
 #ifdef _WIN32
     hello.pid = GetCurrentProcessId();
     WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa)) { free(c); return PLH_E_IO; }
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) goto fail;
+    c->wsa_started = 1;
     int use_tcp = 1;
 #else
     hello.pid = (uint32_t)getpid();
     const char *ft = getenv("PLH_BRIDGE_FORCE_TCP");
     int use_tcp = ft && *ft == '1';
 #endif
-    int r = PLH_E_IO;
     if (use_tcp) {
         char portbuf[16] = { 0 };
         size_t len = 0;
-        snprintf(path, sizeof path, "%s/%s", dir, PLH_PORT_FILE);
+        int pl = snprintf(path, sizeof path, "%s/%s", dir, PLH_PORT_FILE);
+        if (pl < 0 || (size_t)pl >= sizeof path) { r = PLH_E_INVAL; goto fail; }
         if (read_small_file(path, portbuf, sizeof portbuf - 1, &len) < 0) { r = PLH_E_NOENT; goto fail; }
-        int port = atoi(portbuf);
-        snprintf(path, sizeof path, "%s/%s", dir, PLH_TOKEN_FILE);
+        char *end = NULL;
+        long port = strtol(portbuf, &end, 10);
+        if (!end || end == portbuf || (*end != '\0' && *end != '\n' && *end != '\r') || port < 1 || port > 65535) {
+            r = PLH_E_PROTO;
+            goto fail;
+        }
+        pl = snprintf(path, sizeof path, "%s/%s", dir, PLH_TOKEN_FILE);
+        if (pl < 0 || (size_t)pl >= sizeof path) { r = PLH_E_INVAL; goto fail; }
         if (read_small_file(path, hello.token, sizeof hello.token, &len) < 0 || len != PLH_TOKEN_SIZE) {
             r = PLH_E_AUTH;
             goto fail;
         }
+#ifdef _WIN32
         c->s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+#else
+        c->s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+#endif
         if (c->s == BAD_SOCK) goto fail;
         struct sockaddr_in a;
         memset(&a, 0, sizeof a);
@@ -468,8 +577,8 @@ int plh_conn_open(struct plh_conn **out, uint32_t client_kind, const char *name,
     } else {
 #ifndef _WIN32
         struct sockaddr_un a = { .sun_family = AF_UNIX };
-        snprintf(path, sizeof path, "%s/%s", dir, PLH_SOCKET_NAME);
-        if (strlen(path) >= sizeof a.sun_path) goto fail;
+        int pl = snprintf(path, sizeof path, "%s/%s", dir, PLH_SOCKET_NAME);
+        if (pl < 0 || (size_t)pl >= sizeof path || (size_t)pl >= sizeof a.sun_path) goto fail;
         strcpy(a.sun_path, path);
         c->s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
         if (c->s == BAD_SOCK) goto fail;
@@ -481,15 +590,26 @@ int plh_conn_open(struct plh_conn **out, uint32_t client_kind, const char *name,
     memset(&rep, 0, sizeof rep);
     uint32_t rl = 0;
     r = plh_conn_request(c, PLH_MSG_HELLO, &hello, sizeof hello, &rep, sizeof rep, &rl, 5000);
-    memset(hello.token, 0, sizeof hello.token);
-    if (r == PLH_OK) r = rep.status;
+    wipe_mem(hello.token, sizeof hello.token);
+    if (r == PLH_OK) {
+        if (rl < sizeof(rep.status)) r = PLH_E_PROTO;
+        else r = rep.status;
+    }
     if (r != PLH_OK) goto fail;
     if (reply_out) *reply_out = rep;
     c->dead = 0;
     *out = c;
     return PLH_OK;
 fail:
+    wipe_mem(hello.token, sizeof hello.token);
     if (c->s != BAD_SOCK) sock_close(c->s);
+#ifdef _WIN32
+    if (c->wsa_started) WSACleanup();
+#else
+    pthread_cond_destroy(&c->cond);
+    pthread_mutex_destroy(&c->state_lock);
+    pthread_mutex_destroy(&c->send_lock);
+#endif
     free(c->rbuf);
     free(c);
     return r;
@@ -499,14 +619,38 @@ void plh_conn_close(struct plh_conn *c)
 {
     if (!c) return;
     send_msg(c, PLH_MSG_BYE, 0, NULL, 0);
+    lock(&c->state_lock);
+    c->dead = 1;
+    int has_reader = c->reader_thread;
+    c->reader_thread = 0;
+#ifdef _WIN32
+    HANDLE th = c->thread;
+    DWORD tid = c->thread_id;
+    c->thread = NULL;
+#else
+    pthread_t th = c->thread;
+#endif
+    cond_broadcast(&c->cond);
+    unlock(&c->state_lock);
+
 #ifdef _WIN32
     shutdown(c->s, SD_BOTH);
-    if (c->reader_thread && c->thread) { WaitForSingleObject(c->thread, 2000); CloseHandle(c->thread); }
+    sock_close(c->s);
+    c->s = BAD_SOCK;
+    if (has_reader && th) {
+        if (GetCurrentThreadId() != tid) WaitForSingleObject(th, INFINITE);
+        CloseHandle(th);
+    }
+    if (c->wsa_started) WSACleanup();
 #else
     shutdown(c->s, SHUT_RDWR);
-    if (c->reader_thread) pthread_join(c->thread, NULL);
-#endif
+    if (has_reader && !pthread_equal(pthread_self(), th)) pthread_join(th, NULL);
     sock_close(c->s);
+    c->s = BAD_SOCK;
+    pthread_cond_destroy(&c->cond);
+    pthread_mutex_destroy(&c->state_lock);
+    pthread_mutex_destroy(&c->send_lock);
+#endif
     free(c->rbuf);
     free(c);
 }
@@ -514,14 +658,24 @@ void plh_conn_close(struct plh_conn *c)
 /* ------------------------------------------------------------------ shm */
 int plh_shm_map(struct plh_shm_map *m, const char *name, uint64_t size)
 {
+    if (!m) return PLH_E_INVAL;
     memset(m, 0, sizeof *m);
-    if (strchr(name, '/') || strchr(name, '\\') || strstr(name, "..")) return PLH_E_INVAL;
+    if (!name || !*name || strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
+        strchr(name, '/') || strchr(name, '\\') || size == 0) {
+        return PLH_E_INVAL;
+    }
 #ifdef _WIN32
     char path[300];
-    snprintf(path, sizeof path, "Z:\\dev\\shm\\%s", name);
+    int pl = snprintf(path, sizeof path, "Z:\\dev\\shm\\%s", name);
+    if (pl < 0 || (size_t)pl >= sizeof path) return PLH_E_INVAL;
     HANDLE f = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_EXISTING, 0, NULL);
     if (f == INVALID_HANDLE_VALUE) return PLH_E_NOENT;
+    LARGE_INTEGER fsz;
+    if (!GetFileSizeEx(f, &fsz) || fsz.QuadPart < 0 || (uint64_t)fsz.QuadPart < size) {
+        CloseHandle(f);
+        return PLH_E_INVAL;
+    }
     HANDLE mp = CreateFileMappingA(f, NULL, PAGE_READWRITE, (DWORD)(size >> 32), (DWORD)size, NULL);
     if (!mp) { CloseHandle(f); return PLH_E_IO; }
     void *p = MapViewOfFile(mp, FILE_MAP_ALL_ACCESS, 0, 0, (SIZE_T)size);
@@ -530,9 +684,16 @@ int plh_shm_map(struct plh_shm_map *m, const char *name, uint64_t size)
     m->priv[1] = mp;
 #else
     char path[300];
-    snprintf(path, sizeof path, "/dev/shm/%s", name);
+    int pl = snprintf(path, sizeof path, "/dev/shm/%s", name);
+    if (pl < 0 || (size_t)pl >= sizeof path) return PLH_E_INVAL;
     int fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return PLH_E_NOENT;
+    struct stat st;
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() ||
+        st.st_size < 0 || (uint64_t)st.st_size < size) {
+        close(fd);
+        return PLH_E_INVAL;
+    }
     void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (p == MAP_FAILED) return PLH_E_IO;
@@ -544,7 +705,7 @@ int plh_shm_map(struct plh_shm_map *m, const char *name, uint64_t size)
 
 void plh_shm_unmap(struct plh_shm_map *m)
 {
-    if (!m->ptr) return;
+    if (!m || !m->ptr) return;
 #ifdef _WIN32
     UnmapViewOfFile(m->ptr);
     CloseHandle((HANDLE)m->priv[1]);

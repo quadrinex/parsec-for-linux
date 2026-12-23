@@ -71,6 +71,7 @@ struct plh_cap_output_list {
     uint32_t reserved;
     /* struct plh_cap_output outputs[count]; */
 };
+PLH_STATIC_ASSERT(sizeof(struct plh_cap_output_list) == 8, "cap_output_list");
 
 #define PLH_CAP_F_CURSOR_METADATA 0x1 /* cursor separate (CAP_CURSOR), not drawn into the image */
 #define PLH_CAP_F_CURSOR_EMBEDDED 0x2 /* cursor drawn into the pixels */
@@ -83,6 +84,7 @@ struct plh_cap_open {
     uint32_t slot_count;         /* 0 = default (3), max PLH_CAP_MAX_SLOTS */
     uint32_t format;             /* requested format (enum plh_pixel_format), 0 = BGRA8 */
 };
+PLH_STATIC_ASSERT(sizeof(struct plh_cap_open) == 24, "cap_open");
 
 #define PLH_CAP_MAX_SLOTS 8
 
@@ -107,10 +109,12 @@ struct plh_cap_stream_ref {
     uint32_t stream_id;
     uint32_t reserved;
 };
+PLH_STATIC_ASSERT(sizeof(struct plh_cap_stream_ref) == 8, "cap_stream_ref");
 
 struct plh_rect {
     int32_t left, top, right, bottom;  /* like the Windows RECT */
 };
+PLH_STATIC_ASSERT(sizeof(struct plh_rect) == 16, "rect");
 
 #define PLH_CAP_FRAME_F_DMABUF_BACKED 0x1 /* a native DMA-BUF is attached (zero-copy possible) */
 
@@ -133,6 +137,7 @@ struct plh_cap_release {
     uint32_t stream_id;
     uint32_t slot;
 };
+PLH_STATIC_ASSERT(sizeof(struct plh_cap_release) == 8, "cap_release");
 
 struct plh_cap_cursor {
     uint32_t stream_id;
@@ -161,6 +166,7 @@ struct plh_cap_state {
     uint32_t reserved;
     char     message[128];
 };
+PLH_STATIC_ASSERT(sizeof(struct plh_cap_state) == 144, "cap_state");
 
 struct plh_cap_stats {
     uint32_t stream_id;
@@ -170,6 +176,7 @@ struct plh_cap_stats {
     uint64_t frames_dropped;
     uint64_t last_capture_to_ready_ns; /* copy/convert of the last frame */
 };
+PLH_STATIC_ASSERT(sizeof(struct plh_cap_stats) == 40, "cap_stats");
 
 #define PLH_CAP_SHM_MAGIC 0x50414348u /* "HCAP" */
 struct plh_cap_shm_header {
@@ -180,6 +187,19 @@ struct plh_cap_shm_header {
     uint64_t slot_offset, cursor_offset;
     uint32_t cursor_size, cursor_max;
 };
+PLH_STATIC_ASSERT(sizeof(struct plh_cap_shm_header) == 56, "cap_shm_header");
+
+/* D3D11 SetPrivateData / GetPrivateData tag attached by dxgi.dll to acquired textures
+ * so amfrt64.dll can encode via PLH_ENC_SRC_CAPTURE without GPU->CPU readback. */
+#define PLH_CAP_FRAME_TAG_GUID_INIT \
+    { 0x706c6843u, 0x6170u, 0x4672u, { 0x61, 0x6d, 0x65, 0x54, 0x61, 0x67, 0x30, 0x31 } }
+struct plh_cap_frame_tag {
+    uint64_t frame_id;
+    uint32_t width, height;
+    uint32_t format;
+    uint32_t flags; /* PLH_CAP_FRAME_F_* */
+};
+PLH_STATIC_ASSERT(sizeof(struct plh_cap_frame_tag) == 24, "cap_frame_tag");
 
 #include "plh_proto_vdisplay.h"
 

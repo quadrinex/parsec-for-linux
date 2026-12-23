@@ -49,7 +49,11 @@ int  plh_conn_send(struct plh_conn *c, uint16_t type, const void *payload, uint3
  * callback). Returns the number of messages handled or <0. */
 int  plh_conn_poll(struct plh_conn *c, int timeout_ms);
 /* Log in the daemon (PLH_MSG_LOG). */
+#ifdef __GNUC__
+void plh_conn_log(struct plh_conn *c, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+#else
 void plh_conn_log(struct plh_conn *c, const char *fmt, ...);
+#endif
 
 /* Maps /dev/shm/<name> read/write (PE: via Z:\dev\shm\<name>). */
 struct plh_shm_map {

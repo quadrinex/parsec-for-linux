@@ -15,10 +15,6 @@
 
 #include <stdint.h>
 
-#ifndef PLH_STATIC_ASSERT
-#define PLH_STATIC_ASSERT(c, m) _Static_assert(c, m)
-#endif
-
 enum plh_msg_type_input {
     PLH_MSG_INPUT_EVENTS      = 0x0301, /* C->D plh_input_events_hdr + ev[count]; reply only if seq != 0 (plh_input_status) */
     PLH_MSG_INPUT_SET_LAYOUT  = 0x0302, /* C->D plh_input_layout_hdr + mon[count]; reply plh_input_layout_reply */
@@ -56,11 +52,13 @@ struct plh_input_events_hdr {
     uint32_t count;     /* number of plh_input_ev that follow (<= 4096) */
     uint32_t reserved;
 };
+PLH_STATIC_ASSERT(sizeof(struct plh_input_events_hdr) == 8, "input_events_hdr");
 
 struct plh_input_status {
     int32_t  status;    /* enum plh_status */
     uint32_t applied;   /* events applied */
 };
+PLH_STATIC_ASSERT(sizeof(struct plh_input_status) == 8, "input_status");
 
 /* Monitor layout as seen by Windows (EnumDisplayMonitors). */
 struct plh_input_monitor {
@@ -74,6 +72,7 @@ struct plh_input_layout_hdr {
     uint32_t count;     /* <= 16 */
     uint32_t reserved;
 };
+PLH_STATIC_ASSERT(sizeof(struct plh_input_layout_hdr) == 8, "input_layout_hdr");
 
 struct plh_input_layout_reply {
     int32_t  status;    /* PLH_OK, or PLH_E_NOENT if no translation makes the layouts coincide */
@@ -81,6 +80,7 @@ struct plh_input_layout_reply {
     int32_t  desk_x, desk_y, desk_w, desk_h; /* KWin bounding rectangle */
     uint32_t backend;   /* 1 = uinput, 2 = libei */
 };
+PLH_STATIC_ASSERT(sizeof(struct plh_input_layout_reply) == 32, "input_layout_reply");
 
 /* Gamepad, XINPUT_GAMEPAD layout. */
 struct plh_input_gamepad {
