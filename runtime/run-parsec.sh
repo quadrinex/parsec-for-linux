@@ -3,7 +3,8 @@
 # (parsecd.exe directly, not through the pservice.exe service).
 # Usage: runtime/run-parsec.sh [--trace CHANNELS] [--fg] [--full] [--d3d-trace] [--] [parsecd args]
 #   --trace CHANNELS : WINEDEBUG (e.g. +loaddll,+seh); log -> runtime/traces/parsec-<date>.log
-#   --full           : grouped restart: amfrt64 (install-amf.sh), clipboard gateway (plh-clipd + plh-clipsync.exe),
+#   --full           : grouped restart: amfrt64 (install-amf.sh), clipboard sync (plh-clipsync.exe --bridge,
+#                      or legacy plh-clipd.sh + plh-clipsync.exe when PLH_CLIP_LEGACY=1),
 #                      plh-input-hook.exe, bridge restarted with PLH_INPUT_BACKEND=uinput
 #   --d3d-trace      : PLH_D3D_TRACE=1 (D3D11 tracer of the dxgi proxy)
 #   --fg             : foreground (default: background, PID in runtime/traces/parsec.pid)
@@ -54,6 +55,9 @@ if [ "$FULL" = 1 ]; then
     else
         export PLH_INPUT_BACKEND=off
     fi
+    if [ "${PLH_ENABLE_CLIPBOARD:-1}" != 1 ] || [ "${PLH_CLIP_LEGACY:-0}" = 1 ]; then
+        export PLH_CLIP_DISABLE=1
+    fi
     if [ "${PLH_ENABLE_AMF:-1}" = 1 ]; then
         [ -f "$ROOT_PLH/build/encode/amf/amfrt64.dll" ] && "$ROOT_PLH/src/encode/amf/install-amf.sh" >/dev/null
     else
@@ -83,27 +87,40 @@ if [ -x "$ROOT_PLH/build/bridge/plh-bridge" ] && ! plh_host_bridge_pid >/dev/nul
 fi
 if [ "$FULL" = 1 ]; then
     if [ "${PLH_ENABLE_CLIPBOARD:-1}" = 1 ]; then
-        # clipboard gateway (text): Linux half, then PE half in the prefix
-        CLIPDIR="$PLH_RUNTIME_DIR/plh-bridge/clip"
-        if ! pgrep -u "$(id -u)" -f plh-clipd.sh >/dev/null; then
-            nohup "$ROOT_PLH/src/clipboard/plh-clipd.sh" >"$PLH_TRACES/plh-clipd.log" 2>&1 </dev/null &
-        fi
         CLIPSYNC="$ROOT_PLH/build/clipboard/plh-clipsync.exe"
-        if [ ! -f "$CLIPSYNC" ]; then
-            CACHE_CLIPSYNC="${XDG_CACHE_HOME:-$HOME/.cache}/parsec-for-linux/plh-clipsync.exe"
-            if [ ! -f "$CACHE_CLIPSYNC" ] || [ "$ROOT_PLH/src/clipboard/plh-clipsync.c" -nt "$CACHE_CLIPSYNC" ]; then
-                if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
-                    mkdir -p "$(dirname "$CACHE_CLIPSYNC")"
-                    x86_64-w64-mingw32-gcc -std=c11 -include string.h -o "$CACHE_CLIPSYNC" "$ROOT_PLH/src/clipboard/plh-clipsync.c"
-                fi
+        if [ "${PLH_CLIP_LEGACY:-0}" = 1 ]; then
+            # Legacy file-polling clipboard gateway: Linux half (plh-clipd.sh), then PE half in the prefix
+            CLIPDIR="$PLH_RUNTIME_DIR/plh-bridge/clip"
+            if ! pgrep -u "$(id -u)" -f plh-clipd.sh >/dev/null; then
+                nohup "$ROOT_PLH/src/clipboard/plh-clipd.sh" >"$PLH_TRACES/plh-clipd.log" 2>&1 </dev/null &
             fi
-            [ -f "$CACHE_CLIPSYNC" ] && CLIPSYNC="$CACHE_CLIPSYNC"
-        fi
-        if [ -f "$CLIPSYNC" ]; then
-            sleep 1
-            WINEDEBUG=-all nohup "$WINE" "$CLIPSYNC" "$CLIPDIR" >"$PLH_TRACES/plh-clipsync.log" 2>&1 </dev/null &
+            if [ ! -f "$CLIPSYNC" ]; then
+                CACHE_CLIPSYNC="${XDG_CACHE_HOME:-$HOME/.cache}/parsec-for-linux/plh-clipsync.exe"
+                if [ ! -f "$CACHE_CLIPSYNC" ] || [ "$ROOT_PLH/src/clipboard/plh-clipsync.c" -nt "$CACHE_CLIPSYNC" ]; then
+                    if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+                        mkdir -p "$(dirname "$CACHE_CLIPSYNC")"
+                        x86_64-w64-mingw32-gcc -std=c11 -O2 -I"$ROOT_PLH/src/bridge/client" -I"$ROOT_PLH/src/bridge/proto" \
+                            -o "$CACHE_CLIPSYNC" "$ROOT_PLH/src/clipboard/plh-clipsync.c" "$ROOT_PLH/src/bridge/client/plh_client.c" \
+                            -luser32 -lws2_32 2>/dev/null || \
+                        x86_64-w64-mingw32-gcc -std=c11 -include string.h -o "$CACHE_CLIPSYNC" \
+                            "$ROOT_PLH/src/clipboard/plh-clipsync.c" -luser32 2>/dev/null || true
+                    fi
+                fi
+                [ -f "$CACHE_CLIPSYNC" ] && CLIPSYNC="$CACHE_CLIPSYNC"
+            fi
+            if [ -f "$CLIPSYNC" ]; then
+                sleep 1
+                WINEDEBUG=-all nohup "$WINE" "$CLIPSYNC" "$CLIPDIR" >"$PLH_TRACES/plh-clipsync.log" 2>&1 </dev/null &
+            else
+                echo "run-parsec: warning: plh-clipsync.exe missing (run make to build it); Windows clipboard sync disabled" >&2
+            fi
         else
-            echo "run-parsec: warning: plh-clipsync.exe missing (run make to build it); Windows clipboard sync disabled" >&2
+            # Native bridge clipboard sync (PLH_SVC_CLIPBOARD in plh-bridge <-> plh-clipsync.exe --bridge)
+            if [ -f "$CLIPSYNC" ]; then
+                WINEDEBUG=-all nohup "$WINE" "$CLIPSYNC" --bridge >"$PLH_TRACES/plh-clipsync.log" 2>&1 </dev/null &
+            else
+                echo "run-parsec: warning: plh-clipsync.exe missing (run make to build it); Windows clipboard sync disabled" >&2
+            fi
         fi
     fi
     if [ "${PLH_ENABLE_INPUT:-1}" = 1 ]; then
