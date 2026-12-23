@@ -30,7 +30,12 @@ struct kwin_be {
     struct zkde_screencast_stream_unstable_v1 *st;
     struct cap_pw *pw;
     uint32_t node;
+    struct kwin_be *next;
 };
+
+static struct kwin_be *kstreams;
+static struct zkde_screencast_stream_unstable_v1 *vst;
+static void (*vout_lost_cb)(void);
 
 static void o_geometry(void *d, struct wl_output *w, int32_t x, int32_t y, int32_t pw, int32_t ph, int32_t sub,
                        const char *make, const char *model, int32_t tr)
@@ -64,25 +69,68 @@ static void reg_remove(void *d, struct wl_registry *r, uint32_t name)
         if (outs[i].global == name) {
             wl_output_release(outs[i].wl);
             outs[i] = outs[--nouts];
+            if (i < nouts) wl_proxy_set_user_data((struct wl_proxy *)outs[i].wl, &outs[i]);
             break;
         }
 }
 static const struct wl_registry_listener reg_l = { reg_global, reg_remove };
+
+static void teardown_wl(int notify)
+{
+    int had_vst = vst != NULL;
+    void (*lost_cb)(void) = vout_lost_cb;
+
+    if (dpy) plh_loop_del_fd(wl_display_get_fd(dpy));
+
+    for (struct kwin_be *k = kstreams; k; k = k->next) {
+        if (k->st) {
+            zkde_screencast_stream_unstable_v1_destroy(k->st);
+            k->st = NULL;
+        }
+    }
+    if (vst) {
+        zkde_screencast_stream_unstable_v1_destroy(vst);
+        vst = NULL;
+    }
+    for (int i = 0; i < nouts; i++) {
+        if (outs[i].wl) wl_output_destroy(outs[i].wl);
+    }
+    nouts = 0;
+    if (sc) {
+        zkde_screencast_unstable_v1_destroy(sc);
+        sc = NULL;
+        sc_version = 0;
+    }
+    if (reg) {
+        wl_registry_destroy(reg);
+        reg = NULL;
+    }
+    if (dpy) {
+        wl_display_disconnect(dpy);
+        dpy = NULL;
+    }
+
+    if (notify) {
+        for (struct kwin_be *k = kstreams; k; k = k->next)
+            cap_stream_state(k->s, PLH_CAP_STATE_ERROR, PLH_E_IO, "Wayland connection lost");
+        if (had_vst && lost_cb) lost_cb();
+    }
+}
 
 static void wl_io(int fd, uint32_t ev, void *d)
 {
     (void)fd; (void)d;
     if (ev & (EPOLLERR | EPOLLHUP)) {
         PLH_ERR(MOD, "Wayland connection lost");
-        plh_loop_del_fd(fd);
+        teardown_wl(1);
         return;
     }
-    if (wl_display_dispatch(dpy) < 0) {
+    if (!dpy || wl_display_dispatch(dpy) < 0) {
         PLH_ERR(MOD, "wl_display_dispatch failed");
-        plh_loop_del_fd(fd);
+        teardown_wl(1);
         return;
     }
-    wl_display_flush(dpy);
+    if (dpy) wl_display_flush(dpy);
 }
 
 static int ensure_wl(void)
@@ -91,10 +139,16 @@ static int ensure_wl(void)
     dpy = wl_display_connect(NULL);
     if (!dpy) return PLH_E_IO;
     reg = wl_display_get_registry(dpy);
+    if (!reg) { teardown_wl(0); return PLH_E_IO; }
     wl_registry_add_listener(reg, &reg_l, NULL);
-    wl_display_roundtrip(dpy);
-    wl_display_roundtrip(dpy);
-    plh_loop_add_fd(wl_display_get_fd(dpy), EPOLLIN, wl_io, NULL);
+    if (wl_display_roundtrip(dpy) < 0 || wl_display_roundtrip(dpy) < 0) {
+        teardown_wl(0);
+        return PLH_E_IO;
+    }
+    if (plh_loop_add_fd(wl_display_get_fd(dpy), EPOLLIN, wl_io, NULL) < 0) {
+        teardown_wl(0);
+        return PLH_E_IO;
+    }
     if (!sc) {
         PLH_WARN(MOD, "zkde_screencast_unstable_v1 not advertised by the compositor (not authorized or not KWin)");
         return PLH_E_PERM;
@@ -150,16 +204,26 @@ static int kwin_start(struct cap_stream *s, const struct plh_cap_output *out)
     int r = ensure_wl();
     if (r) return r;
     struct kout *o = NULL;
-    for (int i = 0; i < nouts; i++) if (!strcmp(outs[i].name, out->name)) o = &outs[i];
+    for (int i = 0; i < nouts; i++) if (!strcmp(outs[i].name, out->name)) { o = &outs[i]; break; }
+    if (!o) {
+        if (wl_display_roundtrip(dpy) < 0 || wl_display_roundtrip(dpy) < 0) {
+            teardown_wl(1);
+            return PLH_E_IO;
+        }
+        for (int i = 0; i < nouts; i++) if (!strcmp(outs[i].name, out->name)) { o = &outs[i]; break; }
+    }
     if (!o) return PLH_E_NOENT;
     struct kwin_be *k = calloc(1, sizeof *k);
     if (!k) return PLH_E_NOMEM;
     k->s = s;
-    s->be_data = k;
     uint32_t ptr = (s->flags & PLH_CAP_F_CURSOR_EMBEDDED) ? ZKDE_SCREENCAST_UNSTABLE_V1_POINTER_EMBEDDED
                                                           : ZKDE_SCREENCAST_UNSTABLE_V1_POINTER_METADATA;
     k->st = zkde_screencast_unstable_v1_stream_output(sc, o->wl, ptr);
+    if (!k->st) { free(k); return PLH_E_IO; }
     zkde_screencast_stream_unstable_v1_add_listener(k->st, &st_l, k);
+    k->next = kstreams;
+    kstreams = k;
+    s->be_data = k;
     wl_display_flush(dpy);
     return PLH_OK; /* the node arrives asynchronously */
 }
@@ -168,6 +232,9 @@ static void kwin_stop(struct cap_stream *s)
 {
     struct kwin_be *k = s->be_data;
     if (!k) return;
+    struct kwin_be **pp;
+    for (pp = &kstreams; *pp; pp = &(*pp)->next)
+        if (*pp == k) { *pp = k->next; break; }
     cap_pw_stop(k->pw);
     if (k->st) zkde_screencast_stream_unstable_v1_close(k->st);
     if (dpy) wl_display_flush(dpy);
@@ -180,14 +247,16 @@ const struct cap_backend_ops cap_backend_kwin = { "kwin", PLH_CAP_BACKEND_KWIN, 
 /* ---- virtual output anchor: one stream_virtual_output without a PipeWire consumer. KWin ties the output to the
  * stream: closing the stream (or the death of this process) removes the output. Capture streams on it are
  * ordinary zkde stream_output streams on its wl_output. */
-static struct zkde_screencast_stream_unstable_v1 *vst;
-static void (*vout_lost_cb)(void);
-
 static void v_closed(void *d, struct zkde_screencast_stream_unstable_v1 *st)
 {
     (void)d;
     PLH_WARN(MOD, "KWin closed the virtual output stream");
-    if (st == vst) { zkde_screencast_stream_unstable_v1_destroy(st); vst = NULL; if (vout_lost_cb) vout_lost_cb(); }
+    if (st == vst) {
+        zkde_screencast_stream_unstable_v1_close(st);
+        vst = NULL;
+        if (dpy) wl_display_flush(dpy);
+        if (vout_lost_cb) vout_lost_cb();
+    }
 }
 static void v_created(void *d, struct zkde_screencast_stream_unstable_v1 *st, uint32_t n)
 { (void)d; (void)st; PLH_INFO(MOD, "virtual output stream: node %u", n); }
@@ -195,7 +264,12 @@ static void v_failed(void *d, struct zkde_screencast_stream_unstable_v1 *st, con
 {
     (void)d;
     PLH_ERR(MOD, "KWin refuses the virtual output: %s", e);
-    if (st == vst) { zkde_screencast_stream_unstable_v1_destroy(st); vst = NULL; if (vout_lost_cb) vout_lost_cb(); }
+    if (st == vst) {
+        zkde_screencast_stream_unstable_v1_close(st);
+        vst = NULL;
+        if (dpy) wl_display_flush(dpy);
+        if (vout_lost_cb) vout_lost_cb();
+    }
 }
 static void v_serial(void *d, struct zkde_screencast_stream_unstable_v1 *st, uint32_t hi, uint32_t lo)
 { (void)d; (void)st; (void)hi; (void)lo; }
@@ -215,6 +289,7 @@ int cap_kwin_vout_start(const char *name, const char *desc, uint32_t w, uint32_t
                 ZKDE_SCREENCAST_UNSTABLE_V1_POINTER_METADATA);
     else
         return PLH_E_UNKNOWN;
+    if (!vst) return PLH_E_IO;
     zkde_screencast_stream_unstable_v1_add_listener(vst, &v_l, NULL);
     wl_display_flush(dpy);
     return PLH_OK;

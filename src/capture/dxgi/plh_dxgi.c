@@ -12,6 +12,7 @@
 #include <d3d11.h>
 #include <dxgi1_6.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include "../../bridge/client/plh_client.h"
@@ -21,6 +22,8 @@
 #define MAXRECT 64
 #define CURMAX 256
 
+static const GUID PLH_CAP_FRAME_TAG_GUID = PLH_CAP_FRAME_TAG_GUID_INIT;
+
 static void plog(const char *fmt, ...)
 {
     char b[512];
@@ -29,6 +32,7 @@ static void plog(const char *fmt, ...)
     int n = vsnprintf(b, sizeof b - 2, fmt, ap);
     va_end(ap);
     if (n < 0) return;
+    if (n >= (int)(sizeof b - 2)) n = (int)(sizeof b - 2) - 1;
     b[n] = '\n'; b[n + 1] = 0;
     fputs("plh-dxgi: ", stderr); fputs(b, stderr); fflush(stderr);
 }
@@ -49,12 +53,20 @@ typedef HRESULT (WINAPI *pf_v)(void);
 typedef HRESULT (WINAPI *pf_dbg)(UINT, REFIID, void **);
 static HMODULE g_real;
 static INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;
+static void install_patch(IUnknown *factory);
 
 static BOOL CALLBACK load_real(PINIT_ONCE o, PVOID p, PVOID *c)
 {
     (void)o; (void)p; (void)c;
+    HMODULE self = NULL;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                       (LPCWSTR)&install_patch, &self);
     WCHAR path[MAX_PATH];
     UINT n = GetSystemDirectoryW(path, MAX_PATH);
+    if (n == 0 || n + 15 >= MAX_PATH) {
+        plog("ERROR: system dir too long");
+        return TRUE;
+    }
     wcscpy(path + n, L"\\dxgi_dxvk.dll");
     g_real = LoadLibraryW(path);
     if (!g_real) plog("ERROR: %ls not found (err %lu)", path, GetLastError());
@@ -68,19 +80,39 @@ static FARPROC real(const char *name)
 
 /* ---------- bridge ---------- */
 struct dup;
+struct conn_ref {
+    struct plh_conn *c;
+    volatile LONG    ref;
+    volatile LONG    dead;
+};
+
 static void vout_unref(void);
-static void redirect_clear(void);
+static void redirect_sync(struct conn_ref *cr);
 static int is_placeholder(void *o);
-static CRITICAL_SECTION g_lock;      /* protects g_dups, g_conn */
+static CRITICAL_SECTION g_lock;      /* protects g_dups, g_cref, g_vd, g_vd_state, g_vd_evt, g_ph, g_vout_* */
 static struct dup *g_dups[MAXDUP];
-static struct plh_conn *g_conn;
+static struct conn_ref *g_cref;
+static struct plh_display_state g_vd_state;
+static int g_vd_state_valid;
+static int g_vd_state_dirty;
+static HANDLE g_vd_evt;
 static INIT_ONCE g_lock_once = INIT_ONCE_STATIC_INIT;
 static BOOL CALLBACK lock_init(PINIT_ONCE o, PVOID p, PVOID *c) { (void)o; (void)p; (void)c; InitializeCriticalSection(&g_lock); return TRUE; }
 static void glock(void) { InitOnceExecuteOnce(&g_lock_once, lock_init, NULL, NULL); EnterCriticalSection(&g_lock); }
 
+static void conn_ref_put(struct conn_ref *cr)
+{
+    if (!cr) return;
+    if (InterlockedDecrement(&cr->ref) == 0) {
+        plh_conn_close(cr->c);
+        free(cr);
+    }
+}
+
 struct dup {
     IDXGIOutputDuplication iface;
     LONG ref;
+    struct conn_ref *conn;
     struct plh_cap_open_reply rep;
     struct plh_shm_map shm;
     ID3D11Device *dev;
@@ -90,112 +122,228 @@ struct dup {
     DXGI_OUTDUPL_DESC desc;
     CRITICAL_SECTION cs;
     CONDITION_VARIABLE cv;
-    int got_first, have_frame, mouse_pending, acquired, closing;
+    int got_first, have_frame, mouse_pending, acquired, acquiring, cur_has_frame, closing;
     uint32_t pend_slot, pend_w, pend_h, pend_stride, pend_nrect, accumulated;
+    uint64_t pend_frame_id;
+    uint32_t pend_flags;
     RECT rects[MAXRECT], cur_rects[MAXRECT];
     uint32_t cur_nrect;
     LARGE_INTEGER last_present, last_mouse;
     int cur_visible; int cur_x, cur_y, cur_hot_x, cur_hot_y; uint32_t cur_w, cur_h;
     uint8_t *shape; int shape_known, shape_dirty;
     uint32_t rep_state;
-    int redirect;                  /* F2: an input redirect was pushed for this duplication */
+    int redirect;                  /* F2: an input redirect is active for this duplication */
+    struct plh_redirect redir;     /* F2: Windows rect -> KWin rect */
     int virt;                      /* duplicates the bridge virtual output (holds a vout reference) */
     /* diagnostics (PLH_DXGI_DIAG) */
     ULONGLONG t_open, t_first_acq, t_last_acq, t_last_rel;
-    LONG n_acq_ok, n_acq_timeout, n_acq_other, n_relframe, n_relframe_bad, n_dirty, n_move, n_shape, n_other_calls;
+    LONG n_acq_ok;
+    volatile LONG n_acq_timeout, n_acq_other;
+    LONG n_relframe, n_relframe_bad, n_dirty, n_move, n_shape, n_other_calls;
     const char *last_call; DWORD last_tid; DWORD open_tid;
     char out_name[96]; void *out_obj;
 };
 #define DUP(p) ((struct dup *)(p))
 
 /* Cursor-path counters, logged every 5 s (plog) so a real Parsec session shows which cursor calls it makes. */
-static struct { volatile LONG acq, acq_mouse, acq_vis, acq_shape_sz, shape_calls, shape_ok, shape_more, ev_cursor, ev_shape, ev_hidden, logged; ULONGLONG last; } g_cs;
+static struct {
+    volatile LONG acq, acq_mouse, acq_vis, acq_shape_sz, shape_calls, shape_ok, shape_more, ev_cursor, ev_shape, ev_hidden, logged;
+    volatile LONGLONG last;
+} g_cs;
+
 static void cursor_stats(void)
 {
-    ULONGLONG now = GetTickCount64();
-    if (!g_cs.last) g_cs.last = now;
-    if (now - g_cs.last < 5000 || !g_cs.acq) return;
-    g_cs.last = now;
+    LONGLONG now = (LONGLONG)GetTickCount64();
+    LONGLONG prev = InterlockedCompareExchange64(&g_cs.last, 0, 0);
+    if (!prev) {
+        InterlockedCompareExchange64(&g_cs.last, now, 0);
+        return;
+    }
+    if (now - prev < 5000 || !g_cs.acq) return;
+    if (InterlockedCompareExchange64(&g_cs.last, now, prev) != prev) return;
     plog("cursor stats: acquire=%ld with_mouse_update=%ld visible=%ld shape_size_reported=%ld | GetFramePointerShape calls=%ld ok=%ld more_data=%ld | bridge events cursor=%ld new_shape=%ld hidden=%ld",
          g_cs.acq, g_cs.acq_mouse, g_cs.acq_vis, g_cs.acq_shape_sz, g_cs.shape_calls, g_cs.shape_ok, g_cs.shape_more, g_cs.ev_cursor, g_cs.ev_shape, g_cs.ev_hidden);
 }
 
+static void release_slot_conn(struct conn_ref *cr, uint32_t sid, uint32_t slot)
+{
+    if (!cr || InterlockedCompareExchange(&cr->dead, 0, 0)) return;
+    struct plh_cap_release r = { sid, slot };
+    plh_conn_send(cr->c, PLH_MSG_CAP_RELEASE, &r, sizeof r);
+}
+
 static void release_slot(struct dup *d, uint32_t slot)
 {
-    struct plh_cap_release r = { d->rep.stream_id, slot };
-    if (g_conn) plh_conn_send(g_conn, PLH_MSG_CAP_RELEASE, &r, sizeof r);
+    release_slot_conn(d->conn, d->rep.stream_id, slot);
 }
 
 static void on_event(void *u, const struct plh_msg_hdr *h, const void *p)
 {
-    (void)u;
+    struct conn_ref *cr = (struct conn_ref *)u;
+    if (!h) return;
+    if (h->type == PLH_MSG_BYE) {
+        if (cr) InterlockedExchange(&cr->dead, 1);
+        glock();
+        for (int i = 0; i < MAXDUP; i++) {
+            struct dup *d = g_dups[i];
+            if (!d || (cr && d->conn != cr)) continue;
+            EnterCriticalSection(&d->cs);
+            d->closing = 1;
+            WakeAllConditionVariable(&d->cv);
+            LeaveCriticalSection(&d->cs);
+        }
+        LeaveCriticalSection(&g_lock);
+        return;
+    }
+    if (h->type == PLH_MSG_DISPLAY_STATE) {
+        if (p && h->size >= sizeof(struct plh_display_state)) {
+            const struct plh_display_state *st = p;
+            glock();
+            g_vd_state = *st;
+            g_vd_state_valid = 1;
+            g_vd_state_dirty = 1;
+            HANDLE ev = g_vd_evt;
+            LeaveCriticalSection(&g_lock);
+            if (ev) SetEvent(ev);
+        }
+        return;
+    }
+    if (!p || h->size < sizeof(uint32_t)) return;
     uint32_t sid = *(const uint32_t *)p;
+    int need_rel = 0;
+    uint32_t rel_slot = 0;
+
     struct dup *d = NULL;
     glock();
-    for (int i = 0; i < MAXDUP; i++) if (g_dups[i] && g_dups[i]->rep.stream_id == sid) d = g_dups[i];
+    for (int i = 0; i < MAXDUP; i++)
+        if (g_dups[i] && g_dups[i]->rep.stream_id == sid && (!cr || g_dups[i]->conn == cr)) { d = g_dups[i]; break; }
     if (!d) {
-        if (h->type == PLH_MSG_CAP_FRAME) release_slot(&(struct dup){ .rep = { .stream_id = sid } }, ((const struct plh_cap_frame *)p)->slot);
+        if (h->type == PLH_MSG_CAP_FRAME && h->size >= sizeof(struct plh_cap_frame)) {
+            need_rel = 1;
+            rel_slot = ((const struct plh_cap_frame *)p)->slot;
+        }
         LeaveCriticalSection(&g_lock);
+        if (need_rel) release_slot_conn(cr, sid, rel_slot);
         return;
     }
     EnterCriticalSection(&d->cs);
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
     if (h->type == PLH_MSG_CAP_FRAME) {
-        const struct plh_cap_frame *f = p;
-        if (d->have_frame) release_slot(d, d->pend_slot);   /* older: released without copying */
-        d->accumulated += 1 + f->dropped;
-        d->have_frame = 1; d->pend_slot = f->slot;
-        d->pend_w = f->width; d->pend_h = f->height; d->pend_stride = f->stride;
-        uint32_t n = f->dirty_count; if (n > MAXRECT) n = 0;
-        const struct plh_rect *r = (const struct plh_rect *)(f + 1);
-        if (h->size < sizeof *f + n * sizeof *r) n = 0;
-        d->pend_nrect = n;
-        for (uint32_t i = 0; i < n; i++) d->rects[i] = (RECT){ r[i].left, r[i].top, r[i].right, r[i].bottom };
-        d->last_present = now;
-        WakeAllConditionVariable(&d->cv);
-    } else if (h->type == PLH_MSG_CAP_CURSOR) {
-        const struct plh_cap_cursor *c = p;
-        InterlockedIncrement(&g_cs.ev_cursor); if (!c->visible) InterlockedIncrement(&g_cs.ev_hidden); if (c->shape_changed) InterlockedIncrement(&g_cs.ev_shape);
-        d->cur_visible = (int)c->visible; d->last_mouse = now;
-        d->cur_x = c->x - c->hot_x; d->cur_y = c->y - c->hot_y;
-        if (c->shape_changed && c->width && c->height && c->width <= CURMAX && c->height <= CURMAX) {
-            const uint8_t *src = (const uint8_t *)d->shm.ptr + d->rep.cursor_offset + (uint64_t)(c->shape_serial & 1) * d->rep.cursor_size;
-            if (!d->shape) d->shape = malloc(CURMAX * CURMAX * 4);
-            if (d->shape) { memcpy(d->shape, src, (size_t)c->width * c->height * 4); d->shape_known = d->shape_dirty = 1; }
-            d->cur_w = c->width; d->cur_h = c->height; d->cur_hot_x = c->hot_x; d->cur_hot_y = c->hot_y;
+        if (h->size >= sizeof(struct plh_cap_frame)) {
+            const struct plh_cap_frame *f = p;
+            uint64_t slot_end = d->rep.slot_offset + (uint64_t)(f->slot + 1) * d->rep.slot_size;
+            if (f->slot < d->rep.slot_count && d->shm.ptr &&
+                slot_end <= d->shm.size && (uint64_t)f->stride * f->height <= d->rep.slot_size) {
+                int had_pending = d->have_frame;
+                if (had_pending) { need_rel = 1; rel_slot = d->pend_slot; } /* older: released outside locks */
+                d->accumulated += 1 + f->dropped;
+                d->have_frame = 1; d->pend_slot = f->slot;
+                d->pend_w = f->width; d->pend_h = f->height; d->pend_stride = f->stride;
+                d->pend_frame_id = f->frame_id; d->pend_flags = f->flags;
+                uint32_t n = f->dirty_count; if (n > MAXRECT) n = 0;
+                const struct plh_rect *r = (const struct plh_rect *)(f + 1);
+                if (h->size < sizeof *f + (size_t)n * sizeof *r) n = 0;
+                if (had_pending || f->dropped > 0) n = 0; /* intermediate frame(s) skipped: full upload */
+                d->pend_nrect = n;
+                for (uint32_t i = 0; i < n; i++) d->rects[i] = (RECT){ r[i].left, r[i].top, r[i].right, r[i].bottom };
+                d->last_present = now;
+                WakeAllConditionVariable(&d->cv);
+            } else {
+                need_rel = 1;
+                rel_slot = f->slot;
+            }
         }
-        if (InterlockedIncrement(&g_cs.logged) <= 6)
-            plog("cursor event: visible=%d pointer=%d,%d hot=%d,%d shape=%ux%u changed=%d -> DXGI Position(top-left)=%ld,%ld Visible=%d; first px BGRA=%02x%02x%02x%02x",
-                 c->visible, c->x, c->y, c->hot_x, c->hot_y, d->cur_w, d->cur_h, c->shape_changed, d->cur_x, d->cur_y, d->cur_visible,
-                 d->shape ? d->shape[0] : 0, d->shape ? d->shape[1] : 0, d->shape ? d->shape[2] : 0, d->shape ? d->shape[3] : 0);
-        d->mouse_pending = 1;
-        WakeAllConditionVariable(&d->cv);
+    } else if (h->type == PLH_MSG_CAP_CURSOR) {
+        if (h->size >= sizeof(struct plh_cap_cursor)) {
+            const struct plh_cap_cursor *c = p;
+            InterlockedIncrement(&g_cs.ev_cursor);
+            if (!c->visible) InterlockedIncrement(&g_cs.ev_hidden);
+            if (c->shape_changed) InterlockedIncrement(&g_cs.ev_shape);
+            d->cur_visible = (int)c->visible; d->last_mouse = now;
+            d->cur_x = c->x - c->hot_x; d->cur_y = c->y - c->hot_y;
+            if (c->shape_changed && c->width && c->height && c->width <= CURMAX && c->height <= CURMAX) {
+                size_t cbytes = (size_t)c->width * c->height * 4;
+                uint64_t coff = d->rep.cursor_offset + (uint64_t)(c->shape_serial & 1) * d->rep.cursor_size;
+                if (d->shm.ptr && cbytes <= d->rep.cursor_size && coff <= d->shm.size && cbytes <= d->shm.size - coff) {
+                    const uint8_t *src = (const uint8_t *)d->shm.ptr + coff;
+                    if (!d->shape) d->shape = malloc(CURMAX * CURMAX * 4);
+                    if (d->shape) { memcpy(d->shape, src, cbytes); d->shape_known = d->shape_dirty = 1; }
+                    d->cur_w = c->width; d->cur_h = c->height; d->cur_hot_x = c->hot_x; d->cur_hot_y = c->hot_y;
+                }
+            }
+            if (InterlockedIncrement(&g_cs.logged) <= 6)
+                plog("cursor event: visible=%d pointer=%d,%d hot=%d,%d shape=%ux%u changed=%d -> DXGI Position(top-left)=%d,%d Visible=%d; first px BGRA=%02x%02x%02x%02x",
+                     c->visible, c->x, c->y, c->hot_x, c->hot_y, d->cur_w, d->cur_h, c->shape_changed, d->cur_x, d->cur_y, d->cur_visible,
+                     d->shape ? d->shape[0] : 0, d->shape ? d->shape[1] : 0, d->shape ? d->shape[2] : 0, d->shape ? d->shape[3] : 0);
+            d->mouse_pending = 1;
+            WakeAllConditionVariable(&d->cv);
+        }
+    } else if (h->type == PLH_MSG_CAP_STATE) {
+        if (h->size >= sizeof(struct plh_cap_state)) {
+            const struct plh_cap_state *st = p;
+            d->rep_state = st->state;
+            if (st->state == PLH_CAP_STATE_CLOSED || st->state == PLH_CAP_STATE_ERROR) {
+                d->closing = 1;
+                WakeAllConditionVariable(&d->cv);
+            }
+        }
     }
     LeaveCriticalSection(&d->cs);
     LeaveCriticalSection(&g_lock);
+    if (need_rel) release_slot_conn(cr, sid, rel_slot);
 }
 
-static struct plh_conn *bridge(void)
+static struct conn_ref *bridge(void)
 {
+    struct conn_ref *old = NULL;
     glock();
-    if (!g_conn) {
-        struct plh_conn *c = NULL;
-        int r = plh_conn_open(&c, PLH_CLIENT_DXGI, "plh-dxgi", NULL);
-        if (r) plog("cannot connect to the bridge (%d): DuplicateOutput will fail", r);
-        else {
-            plh_conn_set_event_cb(c, on_event, NULL);
-            plh_conn_start_reader(c);
-            g_conn = c;
-        }
+    if (g_cref && InterlockedCompareExchange(&g_cref->dead, 0, 0)) {
+        old = g_cref;
+        g_cref = NULL;
     }
-    struct plh_conn *c = g_conn;
+    if (g_cref) {
+        struct conn_ref *cr = g_cref;
+        InterlockedIncrement(&cr->ref);
+        LeaveCriticalSection(&g_lock);
+        if (old) conn_ref_put(old);
+        return cr;
+    }
     LeaveCriticalSection(&g_lock);
-    return c;
+    if (old) conn_ref_put(old);
+
+    struct plh_conn *c = NULL;
+    int r = plh_conn_open(&c, PLH_CLIENT_DXGI, "plh-dxgi", NULL);
+    if (r) {
+        plog("cannot connect to the bridge (%d): DuplicateOutput will fail", r);
+        return NULL;
+    }
+    struct conn_ref *ncr = calloc(1, sizeof *ncr);
+    if (!ncr) { plh_conn_close(c); return NULL; }
+    ncr->c = c;
+    ncr->ref = 2; /* 1 for g_cref, 1 for caller */
+    plh_conn_set_event_cb(c, on_event, ncr);
+    plh_conn_start_reader(c);
+
+    glock();
+    if (!g_cref) {
+        g_cref = ncr;
+        LeaveCriticalSection(&g_lock);
+        return ncr;
+    }
+    struct conn_ref *existing = g_cref;
+    InterlockedIncrement(&existing->ref);
+    LeaveCriticalSection(&g_lock);
+    /* Another thread connected first: drop both refs on ncr */
+    InterlockedDecrement(&ncr->ref);
+    conn_ref_put(ncr);
+    return existing;
 }
 
 /* ---------- IDXGIOutputDuplication ---------- */
 static HRESULT STDMETHODCALLTYPE d_QI(IDXGIOutputDuplication *s, REFIID riid, void **o)
 {
+    if (!o) return E_POINTER;
+    if (!riid) { *o = NULL; return E_INVALIDARG; }
     if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IDXGIObject) || IsEqualIID(riid, &IID_IDXGIOutputDuplication)) {
         *o = s; IDXGIOutputDuplication_AddRef(s); return S_OK;
     }
@@ -212,21 +360,24 @@ static ULONG STDMETHODCALLTYPE d_Release(IDXGIOutputDuplication *s)
         dlog("stream %u (%s, out %p) RELEASED by tid %lu (opened by tid %lu): lifetime %llu ms, acquire ok=%ld timeout=%ld other=%ld, ReleaseFrame ok=%ld bad=%ld, "
              "dirty=%ld move=%ld shape=%ld; frame held at release=%d; last call %s (tid %lu) %llu ms ago; last acquire %llu ms ago",
              d->rep.stream_id, d->out_name, d->out_obj, (unsigned long)GetCurrentThreadId(), (unsigned long)d->open_tid, (unsigned long long)(now - d->t_open),
-             d->n_acq_ok, d->n_acq_timeout, d->n_acq_other, d->n_relframe, d->n_relframe_bad, d->n_dirty, d->n_move, d->n_shape, d->acquired,
+             d->n_acq_ok, (long)d->n_acq_timeout, (long)d->n_acq_other, d->n_relframe, d->n_relframe_bad, d->n_dirty, d->n_move, d->n_shape, d->acquired,
              d->last_call ? d->last_call : "(none)", (unsigned long)d->last_tid, (unsigned long long)(now - (d->t_last_acq ? d->t_last_acq : d->t_open)),
              (unsigned long long)(d->t_last_acq ? now - d->t_last_acq : 0));
     }
     glock();
     for (int i = 0; i < MAXDUP; i++) if (g_dups[i] == d) g_dups[i] = NULL;
     LeaveCriticalSection(&g_lock);
-    struct plh_cap_stream_ref sr = { d->rep.stream_id, 0 };
-    if (g_conn) plh_conn_request(g_conn, PLH_MSG_CAP_CLOSE, &sr, sizeof sr, NULL, 0, NULL, 2000);
+    if (d->conn && !InterlockedCompareExchange(&d->conn->dead, 0, 0)) {
+        struct plh_cap_stream_ref sr = { d->rep.stream_id, 0 };
+        plh_conn_request(d->conn->c, PLH_MSG_CAP_CLOSE, &sr, sizeof sr, NULL, 0, NULL, 2000);
+    }
+    if (d->redirect) redirect_sync(d->conn);
+    conn_ref_put(d->conn);
     plh_shm_unmap(&d->shm);
     if (d->tex) ID3D11Texture2D_Release(d->tex);
     if (d->mt) ID3D10Multithread_Release(d->mt);
     if (d->ctx) ID3D11DeviceContext_Release(d->ctx);
     if (d->dev) ID3D11Device_Release(d->dev);
-    if (d->redirect) redirect_clear();
     if (d->virt) vout_unref();
     DeleteCriticalSection(&d->cs);
     free(d->shape); free(d);
@@ -235,8 +386,8 @@ static ULONG STDMETHODCALLTYPE d_Release(IDXGIOutputDuplication *s)
 static HRESULT STDMETHODCALLTYPE d_SetPD(IDXGIOutputDuplication *s, REFGUID g, UINT n, const void *p) { (void)s; (void)g; (void)n; (void)p; return E_NOTIMPL; }
 static HRESULT STDMETHODCALLTYPE d_SetPDI(IDXGIOutputDuplication *s, REFGUID g, const IUnknown *p) { (void)s; (void)g; (void)p; return E_NOTIMPL; }
 static HRESULT STDMETHODCALLTYPE d_GetPD(IDXGIOutputDuplication *s, REFGUID g, UINT *n, void *p) { (void)s; (void)g; (void)n; (void)p; return DXGI_ERROR_NOT_FOUND; }
-static HRESULT STDMETHODCALLTYPE d_GetParent(IDXGIOutputDuplication *s, REFIID r, void **p) { (void)s; (void)r; *p = NULL; return E_NOINTERFACE; }
-static void STDMETHODCALLTYPE d_GetDesc(IDXGIOutputDuplication *s, DXGI_OUTDUPL_DESC *o) { *o = DUP(s)->desc; }
+static HRESULT STDMETHODCALLTYPE d_GetParent(IDXGIOutputDuplication *s, REFIID r, void **p) { (void)s; (void)r; if (!p) return E_POINTER; *p = NULL; return E_NOINTERFACE; }
+static void STDMETHODCALLTYPE d_GetDesc(IDXGIOutputDuplication *s, DXGI_OUTDUPL_DESC *o) { if (!o) return; *o = DUP(s)->desc; }
 
 static HRESULT STDMETHODCALLTYPE d_Acquire(IDXGIOutputDuplication *s, UINT timeout, DXGI_OUTDUPL_FRAME_INFO *fi, IDXGIResource **res)
 {
@@ -245,53 +396,141 @@ static HRESULT STDMETHODCALLTYPE d_Acquire(IDXGIOutputDuplication *s, UINT timeo
     memset(fi, 0, sizeof *fi); *res = NULL;
     EnterCriticalSection(&d->cs);
     d->last_call = "AcquireNextFrame"; d->last_tid = GetCurrentThreadId();
-    if (d->acquired) { LeaveCriticalSection(&d->cs); d->n_acq_other++; dlog("stream %u AcquireNextFrame -> INVALID_CALL (previous frame not released)", d->rep.stream_id); return DXGI_ERROR_INVALID_CALL; }
+    if (d->acquired || d->acquiring) {
+        LeaveCriticalSection(&d->cs);
+        InterlockedIncrement(&d->n_acq_other);
+        dlog("stream %u AcquireNextFrame -> INVALID_CALL (previous frame not released)", d->rep.stream_id);
+        return DXGI_ERROR_INVALID_CALL;
+    }
     ULONGLONG t0 = GetTickCount64();
     while (!d->have_frame && !(d->mouse_pending && d->got_first) && !d->closing) {
-        ULONGLONG el = GetTickCount64() - t0;
-        if (el >= timeout) {
-            LeaveCriticalSection(&d->cs);
-            if (++d->n_acq_timeout <= 3) dlog("stream %u AcquireNextFrame(%u ms) -> WAIT_TIMEOUT (#%ld, frames so far %ld)", d->rep.stream_id, timeout, d->n_acq_timeout, d->n_acq_ok);
-            return DXGI_ERROR_WAIT_TIMEOUT;
+        DWORD wait_ms = INFINITE;
+        if (timeout != INFINITE) {
+            ULONGLONG el = GetTickCount64() - t0;
+            if (el >= timeout) {
+                LeaveCriticalSection(&d->cs);
+                LONG nt = InterlockedIncrement(&d->n_acq_timeout);
+                if (nt <= 3) dlog("stream %u AcquireNextFrame(%u ms) -> WAIT_TIMEOUT (#%ld, frames so far %ld)", d->rep.stream_id, timeout, nt, d->n_acq_ok);
+                return DXGI_ERROR_WAIT_TIMEOUT;
+            }
+            wait_ms = (DWORD)(timeout - el);
         }
-        SleepConditionVariableCS(&d->cv, &d->cs, (DWORD)(timeout == INFINITE ? INFINITE : timeout - el));
+        SleepConditionVariableCS(&d->cv, &d->cs, wait_ms);
     }
-    if (d->closing) { LeaveCriticalSection(&d->cs); d->n_acq_other++; dlog("stream %u AcquireNextFrame -> ACCESS_LOST (closing)", d->rep.stream_id); return DXGI_ERROR_ACCESS_LOST; }
-    if (d->have_frame) {
-        const uint8_t *px = (const uint8_t *)d->shm.ptr + d->rep.slot_offset + (uint64_t)d->pend_slot * d->rep.slot_size;
-        if (d->pend_w == d->desc.ModeDesc.Width && d->pend_h == d->desc.ModeDesc.Height) {
-            if (d->mt) ID3D10Multithread_Enter(d->mt);
-            ID3D11DeviceContext_UpdateSubresource(d->ctx, (ID3D11Resource *)d->tex, 0, NULL, px, d->pend_stride, 0);
-            if (d->mt) ID3D10Multithread_Leave(d->mt);
-        } else plog("frame size %ux%u != %ux%u: ignored", d->pend_w, d->pend_h, d->desc.ModeDesc.Width, d->desc.ModeDesc.Height);
-        release_slot(d, d->pend_slot);
-        d->have_frame = 0; d->got_first = 1;
+    if (d->closing) {
+        LeaveCriticalSection(&d->cs);
+        InterlockedIncrement(&d->n_acq_other);
+        dlog("stream %u AcquireNextFrame -> ACCESS_LOST (closing)", d->rep.stream_id);
+        return DXGI_ERROR_ACCESS_LOST;
+    }
+
+    /* Claim the pending frame/mouse metadata under d->cs, then release d->cs before GPU upload & IPC. */
+    d->acquiring = 1;
+    int got_frame = d->have_frame;
+    int had_first = d->got_first;
+    uint32_t slot = 0, fw = 0, fh = 0, fstride = 0;
+    uint64_t frame_id = 0;
+    uint32_t fflags = 0;
+    uint32_t nrect = 0;
+    RECT local_rects[MAXRECT];
+    if (got_frame) {
+        slot = d->pend_slot;
+        fw = d->pend_w;
+        fh = d->pend_h;
+        fstride = d->pend_stride;
+        frame_id = d->pend_frame_id;
+        fflags = d->pend_flags;
+        d->have_frame = 0;
+        d->got_first = 1;
+        d->cur_has_frame = 1;
         fi->LastPresentTime = d->last_present;
-        fi->AccumulatedFrames = d->accumulated; d->accumulated = 0;
+        fi->AccumulatedFrames = d->accumulated;
+        d->accumulated = 0;
         d->cur_nrect = d->pend_nrect;
-        memcpy(d->cur_rects, d->rects, d->pend_nrect * sizeof(RECT));
+        nrect = d->cur_nrect;
+        if (nrect) {
+            memcpy(d->cur_rects, d->rects, nrect * sizeof(RECT));
+            memcpy(local_rects, d->rects, nrect * sizeof(RECT));
+        }
+    } else {
+        d->cur_has_frame = 0;
+        d->cur_nrect = 0;
     }
-    if (d->mouse_pending) {
+    int got_mouse = d->mouse_pending;
+    if (got_mouse) {
         fi->LastMouseUpdateTime = d->last_mouse;
         d->mouse_pending = 0;
     }
-    InterlockedIncrement(&g_cs.acq); if (fi->LastMouseUpdateTime.QuadPart) InterlockedIncrement(&g_cs.acq_mouse); if (d->cur_visible) InterlockedIncrement(&g_cs.acq_vis);
-    fi->PointerPosition.Visible = d->cur_visible;
+    int cur_vis = d->cur_visible;
+    fi->PointerPosition.Visible = cur_vis;
     fi->PointerPosition.Position = (POINT){ d->cur_x, d->cur_y };
-    if (d->shape_dirty) { fi->PointerShapeBufferSize = d->cur_w * 4 * d->cur_h; InterlockedIncrement(&g_cs.acq_shape_sz); }
-    cursor_stats();
-    UINT nr = d->cur_nrect ? d->cur_nrect : 1;
-    fi->TotalMetadataBufferSize = fi->AccumulatedFrames ? nr * sizeof(RECT) : 0;
-    d->acquired = 1;
-    d->t_last_acq = GetTickCount64(); if (!d->t_first_acq) d->t_first_acq = d->t_last_acq;
-    d->n_acq_ok++;
-    if (d->n_acq_ok <= 8)
-        dlog("stream %u AcquireNextFrame #%ld ok: accumulated=%u present=%lld mouse=%lld metadata=%u ptr_vis=%d shape_sz=%u have_dirty=%u",
-             d->rep.stream_id, d->n_acq_ok, (unsigned)fi->AccumulatedFrames, (long long)fi->LastPresentTime.QuadPart,
-             (long long)fi->LastMouseUpdateTime.QuadPart, (unsigned)fi->TotalMetadataBufferSize, (int)fi->PointerPosition.Visible,
-             (unsigned)fi->PointerShapeBufferSize, d->cur_nrect);
+    if (got_mouse && d->shape_dirty) {
+        fi->PointerShapeBufferSize = d->cur_w * 4 * d->cur_h;
+        InterlockedIncrement(&g_cs.acq_shape_sz);
+    }
+    UINT nr = nrect ? nrect : 1;
+    fi->TotalMetadataBufferSize = got_frame ? nr * sizeof(RECT) : 0;
+    uint32_t desc_w = d->desc.ModeDesc.Width, desc_h = d->desc.ModeDesc.Height;
     LeaveCriticalSection(&d->cs);
+
+    if (got_frame) {
+        if (slot < d->rep.slot_count && d->shm.ptr &&
+            d->rep.slot_offset + (uint64_t)(slot + 1) * d->rep.slot_size <= d->shm.size &&
+            (uint64_t)fstride * fh <= d->rep.slot_size) {
+            const uint8_t *px = (const uint8_t *)d->shm.ptr + d->rep.slot_offset + (uint64_t)slot * d->rep.slot_size;
+            if (fw == desc_w && fh == desc_h) {
+                if (d->mt) ID3D10Multithread_Enter(d->mt);
+                if (had_first && nrect > 0) {
+                    for (uint32_t i = 0; i < nrect; i++) {
+                        LONG l = local_rects[i].left, t = local_rects[i].top;
+                        LONG r = local_rects[i].right, b = local_rects[i].bottom;
+                        if (l < 0) l = 0;
+                        if (t < 0) t = 0;
+                        if (r > (LONG)fw) r = (LONG)fw;
+                        if (b > (LONG)fh) b = (LONG)fh;
+                        if (r <= l || b <= t) continue;
+                        D3D11_BOX box = { (UINT)l, (UINT)t, 0, (UINT)r, (UINT)b, 1 };
+                        ID3D11DeviceContext_UpdateSubresource(
+                            d->ctx, (ID3D11Resource *)d->tex, 0, &box,
+                            px + (size_t)t * fstride + (size_t)l * 4, fstride, 0);
+                    }
+                } else {
+                    ID3D11DeviceContext_UpdateSubresource(d->ctx, (ID3D11Resource *)d->tex, 0, NULL, px, fstride, 0);
+                }
+                struct plh_cap_frame_tag tag = { frame_id, fw, fh, d->rep.format, fflags };
+                ID3D11Texture2D_SetPrivateData(d->tex, &PLH_CAP_FRAME_TAG_GUID, sizeof tag, &tag);
+                if (d->mt) ID3D10Multithread_Leave(d->mt);
+            } else {
+                plog("frame size %ux%u != %ux%u: ignored", fw, fh, desc_w, desc_h);
+            }
+        }
+        release_slot(d, slot);
+    }
+
+    InterlockedIncrement(&g_cs.acq);
+    if (fi->LastMouseUpdateTime.QuadPart) InterlockedIncrement(&g_cs.acq_mouse);
+    if (cur_vis) InterlockedIncrement(&g_cs.acq_vis);
+    cursor_stats();
+
     HRESULT qh = ID3D11Texture2D_QueryInterface(d->tex, &IID_IDXGIResource, (void **)res);
+
+    EnterCriticalSection(&d->cs);
+    d->acquiring = 0;
+    if (SUCCEEDED(qh)) {
+        d->acquired = 1;
+        d->t_last_acq = GetTickCount64();
+        if (!d->t_first_acq) d->t_first_acq = d->t_last_acq;
+        d->n_acq_ok++;
+        if (d->n_acq_ok <= 8)
+            dlog("stream %u AcquireNextFrame #%ld ok: accumulated=%u present=%lld mouse=%lld metadata=%u ptr_vis=%d shape_sz=%u have_dirty=%u",
+                 d->rep.stream_id, d->n_acq_ok, (unsigned)fi->AccumulatedFrames, (long long)fi->LastPresentTime.QuadPart,
+                 (long long)fi->LastMouseUpdateTime.QuadPart, (unsigned)fi->TotalMetadataBufferSize, (int)fi->PointerPosition.Visible,
+                 (unsigned)fi->PointerShapeBufferSize, nrect);
+    } else {
+        InterlockedIncrement(&d->n_acq_other);
+    }
+    LeaveCriticalSection(&d->cs);
+
     static volatile LONG nq;
     if (plh_trace_enabled() && qh == S_OK && InterlockedIncrement(&nq) <= 3) {
         void *x = NULL; HANDLE sh = NULL;
@@ -318,25 +557,38 @@ static HRESULT STDMETHODCALLTYPE d_DirtyRects(IDXGIOutputDuplication *s, UINT ca
     if (!req) return E_INVALIDARG;
     EnterCriticalSection(&d->cs);
     HRESULT hr = S_OK;
-    UINT n = d->cur_nrect ? d->cur_nrect : 1, need = n * sizeof(RECT);
-    *req = need;
+    UINT need = 0;
     d->n_dirty++; d->last_call = "GetFrameDirtyRects";
-    if (!d->acquired) hr = DXGI_ERROR_INVALID_CALL;
-    else if (cap < need || !buf) hr = DXGI_ERROR_MORE_DATA;
-    else if (d->cur_nrect) memcpy(buf, d->cur_rects, need);
-    else buf[0] = (RECT){ 0, 0, (LONG)d->desc.ModeDesc.Width, (LONG)d->desc.ModeDesc.Height };
+    if (!d->acquired) {
+        *req = 0;
+        hr = DXGI_ERROR_INVALID_CALL;
+    } else if (!d->cur_has_frame) {
+        *req = 0;
+        hr = S_OK;
+    } else {
+        UINT n = d->cur_nrect ? d->cur_nrect : 1;
+        need = n * sizeof(RECT);
+        *req = need;
+        if (cap < need || !buf) hr = DXGI_ERROR_MORE_DATA;
+        else if (d->cur_nrect) memcpy(buf, d->cur_rects, need);
+        else buf[0] = (RECT){ 0, 0, (LONG)d->desc.ModeDesc.Width, (LONG)d->desc.ModeDesc.Height };
+    }
     if (hr != S_OK && d->n_dirty <= 6) dlog("stream %u GetFrameDirtyRects(cap=%u) -> 0x%08lx (need %u)", d->rep.stream_id, cap, hr, need);
     LeaveCriticalSection(&d->cs);
     return hr;
 }
 static HRESULT STDMETHODCALLTYPE d_MoveRects(IDXGIOutputDuplication *s, UINT cap, DXGI_OUTDUPL_MOVE_RECT *buf, UINT *req)
 {
+    struct dup *d = DUP(s);
     (void)cap; (void)buf;
     if (!req) return E_INVALIDARG;
     *req = 0;
-    DUP(s)->n_move++; DUP(s)->last_call = "GetFrameMoveRects";
-    if (!DUP(s)->acquired) dlog("stream %u GetFrameMoveRects -> INVALID_CALL (no frame held)", DUP(s)->rep.stream_id);
-    return DUP(s)->acquired ? S_OK : DXGI_ERROR_INVALID_CALL;
+    EnterCriticalSection(&d->cs);
+    d->n_move++; d->last_call = "GetFrameMoveRects";
+    int acq = d->acquired;
+    LeaveCriticalSection(&d->cs);
+    if (!acq) dlog("stream %u GetFrameMoveRects -> INVALID_CALL (no frame held)", d->rep.stream_id);
+    return acq ? S_OK : DXGI_ERROR_INVALID_CALL;
 }
 static HRESULT STDMETHODCALLTYPE d_PtrShape(IDXGIOutputDuplication *s, UINT cap, void *buf, UINT *req, DXGI_OUTDUPL_POINTER_SHAPE_INFO *info)
 {
@@ -375,6 +627,7 @@ static const IDXGIOutputDuplicationVtbl g_dvtbl = {
  * with the bridge outputs (KWin view): derived from the real layout, never hard-coded. */
 static int match_output(IDXGIOutput *out, const struct plh_cap_output *bo, int nb, int *which, int *txo, int *tyo)
 {
+    if (nb <= 0) return 0;
     DXGI_OUTPUT_DESC me;
     if (FAILED(IDXGIOutput_GetDesc(out, &me))) return 0;
     RECT mr = me.DesktopCoordinates;
@@ -391,6 +644,7 @@ static int match_output(IDXGIOutput *out, const struct plh_cap_output *bo, int n
         IDXGIAdapter_Release(ad);
     }
     if (!na) all[na++] = mr;
+    /* 1. Exact global match: all Wine outputs match bridge outputs under one translation */
     for (int t = 0; t < nb; t++) {              /* hypothesis: bo[t] <-> all[0] */
         int tx = bo[t].x - all[0].left, ty = bo[t].y - all[0].top, ok = 1, hit = -1;
         for (int i = 0; i < na && ok; i++) {
@@ -403,8 +657,48 @@ static int match_output(IDXGIOutput *out, const struct plh_cap_output *bo, int n
         }
         if (ok && hit >= 0) { *which = hit; if (txo) *txo = tx; if (tyo) *tyo = ty; plog("Windows->KWin translation = (%d,%d)", tx, ty); return 1; }
     }
-    /* fallback: rank by increasing position among the outputs, if the counts match */
-    return 0;
+    /* 2. Partial best-fit fallback: maximize matched outputs while matching the target output by size */
+    int mw = (int)(mr.right - mr.left), mh = (int)(mr.bottom - mr.top);
+    int best_hit = -1, best_score = 0, best_tx = 0, best_ty = 0;
+    long long best_dist = -1;
+    for (int t = 0; t < nb; t++) {
+        if ((int)bo[t].width != mw || (int)bo[t].height != mh) continue;
+        int tx = bo[t].x - mr.left, ty = bo[t].y - mr.top;
+        int score = 0;
+        for (int i = 0; i < na; i++) {
+            for (int j = 0; j < nb; j++) {
+                if (bo[j].x - tx == all[i].left && bo[j].y - ty == all[i].top &&
+                    (int)bo[j].width == all[i].right - all[i].left && (int)bo[j].height == all[i].bottom - all[i].top) {
+                    score++;
+                    break;
+                }
+            }
+        }
+        long long dist = llabs((long long)bo[t].x - mr.left) + llabs((long long)bo[t].y - mr.top);
+        if (score > best_score || (score == best_score && (best_dist < 0 || dist < best_dist))) {
+            best_score = score; best_hit = t; best_tx = tx; best_ty = ty; best_dist = dist;
+        }
+    }
+    if (best_hit >= 0) {
+        *which = best_hit; if (txo) *txo = best_tx; if (tyo) *tyo = best_ty;
+        plog("Windows->KWin best-fit translation = (%d,%d) (matched %d/%d -> %s)", best_tx, best_ty, best_score, na, bo[best_hit].name);
+        return 1;
+    }
+    /* 3. Individual closest-size + position fallback for the target output */
+    int best = 0;
+    long long best_cost = -1;
+    for (int j = 0; j < nb; j++) {
+        long long dw = llabs((long long)bo[j].width - mw);
+        long long dh = llabs((long long)bo[j].height - mh);
+        long long dx = llabs((long long)bo[j].x - mr.left);
+        long long dy = llabs((long long)bo[j].y - mr.top);
+        long long cost = (dw + dh) * 10000 + dx + dy;
+        if (best_cost < 0 || cost < best_cost) { best_cost = cost; best = j; }
+    }
+    int tx = bo[best].x - mr.left, ty = bo[best].y - mr.top;
+    *which = best; if (txo) *txo = tx; if (tyo) *tyo = ty;
+    plog("Windows->KWin individual fallback = (%d,%d) (-> %s)", tx, ty, bo[best].name);
+    return 1;
 }
 
 /* ---------- virtual display placeholder (F1) ---------- */
@@ -426,16 +720,22 @@ static LONG g_vout_users;
 static ULONGLONG g_grace_deadline;             /* GetTickCount64() after which an idle output may be destroyed */
 static int g_grace_armed;                      /* an idle output is waiting for its grace deadline */
 static int g_destroying;                      /* a VOUT_DESTROY is in flight (sent outside g_lock) */
-static LONG g_redirect_users;                 /* F2 duplications currently holding the input redirect */
 static volatile LONG g_watch_started;
 
-static int is_placeholder(void *o) { return o && o == (void *)g_ph; }
+static int is_placeholder(void *o)
+{
+    if (!o) return 0;
+    glock();
+    void *ph = (void *)g_ph;
+    LeaveCriticalSection(&g_lock);
+    return o == ph;
+}
 
 static HRESULT STDMETHODCALLTYPE my_GetDesc(IDXGIOutput *s, DXGI_OUTPUT_DESC *d)
 {
     HRESULT hr = g_orig_getdesc(s, d);
     int ph = is_placeholder(s);
-    if (SUCCEEDED(hr) && ph) {
+    if (SUCCEEDED(hr) && d && ph) {
         glock();
         wcscpy(d->DeviceName, g_vd.name);
         d->DesktopCoordinates = g_vd.rect;
@@ -444,17 +744,21 @@ static HRESULT STDMETHODCALLTYPE my_GetDesc(IDXGIOutput *s, DXGI_OUTPUT_DESC *d)
         d->Monitor = NULL;
         LeaveCriticalSection(&g_lock);
     }
-    { static volatile LONG n; if (diag_on() && InterlockedIncrement(&n) <= 300)
-        dlog("IDXGIOutput::GetDesc(%p%s) tid %lu -> 0x%08lx %ls rect %ld,%ld,%ld,%ld attached=%d monitor=%p rot=%d", (void *)s, ph ? " PLACEHOLDER" : "", (unsigned long)GetCurrentThreadId(),
-             hr, SUCCEEDED(hr) ? d->DeviceName : L"-", d->DesktopCoordinates.left, d->DesktopCoordinates.top, d->DesktopCoordinates.right, d->DesktopCoordinates.bottom,
-             (int)d->AttachedToDesktop, (void *)d->Monitor, (int)d->Rotation); }
+    { static volatile LONG n; if (diag_on() && InterlockedIncrement(&n) <= 300) {
+        if (SUCCEEDED(hr) && d)
+            dlog("IDXGIOutput::GetDesc(%p%s) tid %lu -> 0x%08lx %ls rect %ld,%ld,%ld,%ld attached=%d monitor=%p rot=%d", (void *)s, ph ? " PLACEHOLDER" : "", (unsigned long)GetCurrentThreadId(),
+                 hr, d->DeviceName, d->DesktopCoordinates.left, d->DesktopCoordinates.top, d->DesktopCoordinates.right, d->DesktopCoordinates.bottom,
+                 (int)d->AttachedToDesktop, (void *)d->Monitor, (int)d->Rotation);
+        else
+            dlog("IDXGIOutput::GetDesc(%p%s) tid %lu -> 0x%08lx (d=%p)", (void *)s, ph ? " PLACEHOLDER" : "", (unsigned long)GetCurrentThreadId(), hr, (void *)d);
+    } }
     return hr;
 }
 static HRESULT STDMETHODCALLTYPE my_GetDesc1(IDXGIOutput6 *s, DXGI_OUTPUT_DESC1 *d)
 {
     HRESULT hr = g_orig_getdesc1(s, d);
     int ph = is_placeholder(s);
-    if (SUCCEEDED(hr) && ph) {
+    if (SUCCEEDED(hr) && d && ph) {
         glock();
         wcscpy(d->DeviceName, g_vd.name);
         d->DesktopCoordinates = g_vd.rect;
@@ -463,10 +767,14 @@ static HRESULT STDMETHODCALLTYPE my_GetDesc1(IDXGIOutput6 *s, DXGI_OUTPUT_DESC1 
         d->Monitor = NULL;
         LeaveCriticalSection(&g_lock);
     }
-    { static volatile LONG n; if (diag_on() && InterlockedIncrement(&n) <= 300)
-        dlog("IDXGIOutput6::GetDesc1(%p%s) tid %lu -> 0x%08lx %ls rect %ld,%ld,%ld,%ld attached=%d monitor=%p cs=%d bits=%u", (void *)s, ph ? " PLACEHOLDER" : "", (unsigned long)GetCurrentThreadId(),
-             hr, SUCCEEDED(hr) ? d->DeviceName : L"-", d->DesktopCoordinates.left, d->DesktopCoordinates.top, d->DesktopCoordinates.right, d->DesktopCoordinates.bottom,
-             (int)d->AttachedToDesktop, (void *)d->Monitor, (int)d->ColorSpace, d->BitsPerColor); }
+    { static volatile LONG n; if (diag_on() && InterlockedIncrement(&n) <= 300) {
+        if (SUCCEEDED(hr) && d)
+            dlog("IDXGIOutput6::GetDesc1(%p%s) tid %lu -> 0x%08lx %ls rect %ld,%ld,%ld,%ld attached=%d monitor=%p cs=%d bits=%u", (void *)s, ph ? " PLACEHOLDER" : "", (unsigned long)GetCurrentThreadId(),
+                 hr, d->DeviceName, d->DesktopCoordinates.left, d->DesktopCoordinates.top, d->DesktopCoordinates.right, d->DesktopCoordinates.bottom,
+                 (int)d->AttachedToDesktop, (void *)d->Monitor, (int)d->ColorSpace, d->BitsPerColor);
+        else
+            dlog("IDXGIOutput6::GetDesc1(%p%s) tid %lu -> 0x%08lx (d=%p)", (void *)s, ph ? " PLACEHOLDER" : "", (unsigned long)GetCurrentThreadId(), hr, (void *)d);
+    } }
     return hr;
 }
 
@@ -475,7 +783,8 @@ static HRESULT STDMETHODCALLTYPE my_EnumOutputs(IDXGIAdapter *s, UINT i, IDXGIOu
     HRESULT hr = g_orig_enumout(s, i, o);
     { static volatile LONG n; if (diag_on() && InterlockedIncrement(&n) <= 300)
         dlog("IDXGIAdapter::EnumOutputs(%u) tid %lu -> 0x%08lx obj %p", i, (unsigned long)GetCurrentThreadId(), hr, (hr == S_OK && o) ? (void *)*o : NULL); }
-    if (hr != DXGI_ERROR_NOT_FOUND) return hr;
+    if (hr != DXGI_ERROR_NOT_FOUND || !o) return hr;
+    if (s != g_adapter) return hr;
     glock();
     int act = g_vd.active;
     LeaveCriticalSection(&g_lock);
@@ -486,13 +795,26 @@ static HRESULT STDMETHODCALLTYPE my_EnumOutputs(IDXGIAdapter *s, UINT i, IDXGIOu
         IDXGIOutput_Release(prev);
     }
     glock();
-    if (!g_ph) {
-        IDXGIOutput *base = NULL;
-        if (g_orig_enumout(s, 0, &base) == S_OK) g_ph = base;   /* keep our reference: pinned forever */
-    }
     IDXGIOutput *ph = g_ph;
     if (ph) IDXGIOutput_AddRef(ph);
     LeaveCriticalSection(&g_lock);
+    if (!ph) {
+        IDXGIOutput *base = NULL;
+        if (g_orig_enumout(s, 0, &base) == S_OK && base) {
+            glock();
+            if (!g_ph) {
+                g_ph = base; /* keep our reference: pinned forever */
+                IDXGIOutput_AddRef(g_ph);
+                ph = g_ph;
+                base = NULL;
+            } else {
+                ph = g_ph;
+                IDXGIOutput_AddRef(ph);
+            }
+            LeaveCriticalSection(&g_lock);
+            if (base) IDXGIOutput_Release(base);
+        }
+    }
     if (!ph) return hr;
     *o = ph;
     return S_OK;
@@ -508,7 +830,7 @@ static void vd_registry(const struct vd_state *v, int offered)
         if (last_valid || last_off != 1) {
             RegDeleteKeyW(HKEY_LOCAL_MACHINE, L"Software\\Wine\\PlhVirtualDisplay");
             if (last_valid && RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Wine\\PlhMonitorNames", 0, KEY_WRITE, &k) == ERROR_SUCCESS) {
-                WCHAR old[40]; _snwprintf(old, 40, L"%ld,%ld", last.rect.left, last.rect.top);
+                WCHAR old[40]; _snwprintf(old, 40, L"%ld,%ld", last.rect.left, last.rect.top); old[39] = 0;
                 RegDeleteValueW(k, old); RegCloseKey(k);
             }
             last_valid = 0; last_off = 1;
@@ -531,9 +853,9 @@ static void vd_registry(const struct vd_state *v, int offered)
     RegSetValueExW(k, L"Active", 0, REG_DWORD, (const BYTE *)&act, 4);
     RegCloseKey(k);
     WCHAR nm[40];                                 /* patch 0005 mechanism: monitor name keyed by "Left,Top" */
-    _snwprintf(nm, 40, L"%ld,%ld", v->rect.left, v->rect.top);
+    _snwprintf(nm, 40, L"%ld,%ld", v->rect.left, v->rect.top); nm[39] = 0;
     if (last_valid && (last.rect.left != v->rect.left || last.rect.top != v->rect.top)) {
-        WCHAR old[40]; _snwprintf(old, 40, L"%ld,%ld", last.rect.left, last.rect.top);
+        WCHAR old[40]; _snwprintf(old, 40, L"%ld,%ld", last.rect.left, last.rect.top); old[39] = 0;
         if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Wine\\PlhMonitorNames", 0, KEY_WRITE, &k) == ERROR_SUCCESS) { RegDeleteValueW(k, old); RegCloseKey(k); }
     }
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Wine\\PlhMonitorNames", 0, NULL, 0, KEY_WRITE, NULL, &k, NULL) == ERROR_SUCCESS) {
@@ -544,45 +866,48 @@ static void vd_registry(const struct vd_state *v, int offered)
     plog("virtual display registry: %ls %ld,%ld %lux%lu %luHz Active=%lu", v->name, v->rect.left, v->rect.top, w, h, v->hz, act);
 }
 
-static int match_output(IDXGIOutput *out, const struct plh_cap_output *bo, int nb, int *which, int *txo, int *tyo);
-
-/* Asks the bridge for the settings and the real layout and updates the placeholder. Never called from the
- * EnumOutputs hook (no recursion); runs at startup and from the watcher thread. */
-static void vd_refresh(void)
+/* Applies a bridge DISPLAY_STATE snapshot to the placeholder and Wine registry.
+ * Never called from the EnumOutputs hook or the bridge reader thread (uses CAP_LIST_OUTPUTS). */
+static void vd_apply_state(const struct plh_display_state *st, struct conn_ref *cr)
 {
-    struct plh_conn *c = bridge();
-    if (!c || !g_adapter) return;
-    struct plh_display_state st; uint32_t n = 0;
-    if (plh_conn_request(c, PLH_MSG_DISPLAY_STATE, NULL, 0, &st, sizeof st, &n, 3000)) return;
-    if (!(st.flags & PLH_DS_OFFER)) {
+    if (!st || !cr || !g_adapter) return;
+    if (!(st->flags & PLH_DS_OFFER)) {
         glock(); g_vd.active = 0; LeaveCriticalSection(&g_lock);
         vd_registry(NULL, 0);
         return;
     }
     int nwine = 0;
     EnumDisplayMonitors(NULL, NULL, count_monitors_cb, (LPARAM)&nwine);
-    int real_listed = nwine > (int)st.real_total;   /* Wine lists one more monitor than the real outputs: never offer a second one */
+    int real_listed = st->virtual_active && nwine > (int)st->real_total;
     /* Windows -> KWin translation from the real layout */
     int tx = 0, ty = 0, which = -1, have_t = 0;
     uint8_t lbuf[sizeof(struct plh_cap_output_list) + 16 * sizeof(struct plh_cap_output)];
     uint32_t ll = 0;
     IDXGIOutput *o0 = NULL;
     if (g_orig_enumout(g_adapter, 0, &o0) == S_OK) {
-        if (!plh_conn_request(c, PLH_MSG_CAP_LIST_OUTPUTS, NULL, 0, lbuf, sizeof lbuf, &ll, 5000)) {
-            const struct plh_cap_output_list *lst = (void *)lbuf;
-            have_t = lst->count && match_output(o0, (const void *)(lbuf + sizeof *lst), (int)lst->count, &which, &tx, &ty);
+        if (!plh_conn_request(cr->c, PLH_MSG_CAP_LIST_OUTPUTS, NULL, 0, lbuf, sizeof lbuf, &ll, 5000) &&
+            ll >= sizeof(struct plh_cap_output_list)) {
+            const struct plh_cap_output_list *lst = (const void *)lbuf;
+            if (lst->count <= 16 && ll >= sizeof(*lst) + (size_t)lst->count * sizeof(struct plh_cap_output)) {
+                have_t = lst->count && match_output(o0, (const void *)(lbuf + sizeof *lst), (int)lst->count, &which, &tx, &ty);
+            }
         }
         IDXGIOutput_Release(o0);
     }
-    if (!have_t) { plog("virtual display: cannot derive the Windows->KWin translation, placeholder not offered"); glock(); g_vd.active = 0; LeaveCriticalSection(&g_lock); return; }
+    if (!have_t) {
+        plog("virtual display: cannot derive the Windows->KWin translation, placeholder not offered");
+        glock(); g_vd.active = 0; LeaveCriticalSection(&g_lock);
+        return;
+    }
     struct vd_state v = { 0 };
-    int w = (int)st.mode_width, h = (int)st.mode_height;
-    int kx = st.real_right, ky = 0;
-    if (st.virtual_active) { kx = st.vx; ky = st.vy; w = (int)st.vwidth; h = (int)st.vheight; }
+    int w = (int)st->mode_width, h = (int)st->mode_height;
+    int kx = st->real_right, ky = 0;
+    if (st->virtual_active) { kx = st->vx; ky = st->vy; w = (int)st->vwidth; h = (int)st->vheight; }
     v.rect = (RECT){ kx - tx, ky - ty, kx - tx + w, ky - ty + h };
-    v.hz = st.mode_refresh_mhz / 1000;
+    v.hz = st->mode_refresh_mhz / 1000;
     v.real_listed = real_listed;
     _snwprintf(v.name, 32, L"\\\\.\\DISPLAY%d", real_listed ? nwine : nwine + 1);
+    v.name[31] = 0;
     v.active = !real_listed;
     glock();
     int was = g_vd.active;
@@ -592,10 +917,54 @@ static void vd_refresh(void)
     vd_registry(&v, 1);
 }
 
+/* Asks the bridge for the settings and the real layout and updates the placeholder. Never called from the
+ * EnumOutputs hook (no recursion); runs at startup and from the watcher thread. */
+static void vd_refresh(void)
+{
+    struct conn_ref *cr = bridge();
+    if (!cr || !g_adapter) { conn_ref_put(cr); return; }
+    struct plh_display_state st; uint32_t n = 0;
+    if (plh_conn_request(cr->c, PLH_MSG_DISPLAY_STATE, NULL, 0, &st, sizeof st, &n, 3000) || n < sizeof st) {
+        conn_ref_put(cr);
+        return;
+    }
+    glock();
+    g_vd_state = st;
+    g_vd_state_valid = 1;
+    g_vd_state_dirty = 0;
+    LeaveCriticalSection(&g_lock);
+    vd_apply_state(&st, cr);
+    conn_ref_put(cr);
+}
+
 static DWORD WINAPI vd_watcher(void *p)
 {
     (void)p;
-    for (;;) { Sleep(1000); vd_refresh(); }
+    for (;;) {
+        glock();
+        HANDLE ev = g_vd_evt;
+        LeaveCriticalSection(&g_lock);
+        if (ev) WaitForSingleObject(ev, 5000);
+        else Sleep(5000);
+        struct plh_display_state st;
+        int dirty = 0;
+        glock();
+        if (g_vd_state_dirty && g_vd_state_valid) {
+            st = g_vd_state;
+            g_vd_state_dirty = 0;
+            dirty = 1;
+        }
+        LeaveCriticalSection(&g_lock);
+        if (dirty) {
+            struct conn_ref *cr = bridge();
+            if (cr) {
+                vd_apply_state(&st, cr);
+                conn_ref_put(cr);
+            }
+        } else {
+            vd_refresh();
+        }
+    }
     return 0;
 }
 
@@ -611,14 +980,17 @@ static DWORD WINAPI grace_thread(LPVOID p)
         if (g_grace_armed && g_vout_users == 0 && !g_destroying) {
             ULONGLONG now = GetTickCount64();
             if (now >= g_grace_deadline) {
-                struct plh_conn *c = g_conn;
+                struct conn_ref *cr = g_cref;
+                if (cr && !InterlockedCompareExchange(&cr->dead, 0, 0)) InterlockedIncrement(&cr->ref);
+                else cr = NULL;
                 g_grace_armed = 0;
-                if (c) {
+                if (cr) {
                     g_destroying = 1;             /* vout_ref waits for the end of the send */
                     LeaveCriticalSection(&g_lock);
                     struct plh_vout_ref ref = { 0, 0 };
-                    int r = plh_conn_request(c, PLH_MSG_VOUT_DESTROY, &ref, sizeof ref, NULL, 0, NULL, 3000);
+                    int r = plh_conn_request(cr->c, PLH_MSG_VOUT_DESTROY, &ref, sizeof ref, NULL, 0, NULL, 3000);
                     plog("virtual output released after the grace period (%d)", r);
+                    conn_ref_put(cr);
                     glock(); g_destroying = 0; LeaveCriticalSection(&g_lock);
                     continue;
                 }
@@ -651,21 +1023,28 @@ static void vout_unref(void)
 static int f2_wanted(struct plh_conn *c)
 {
     struct plh_display_state st; uint32_t n = 0;
-    if (plh_conn_request(c, PLH_MSG_DISPLAY_STATE, NULL, 0, &st, sizeof st, &n, 3000)) return 0;
+    if (plh_conn_request(c, PLH_MSG_DISPLAY_STATE, NULL, 0, &st, sizeof st, &n, 3000) || n < sizeof st) return 0;
     return (st.flags & PLH_DS_AUTO) && st.real_on == 0;
 }
 
-/* the redirect is shared: cleared only when the last duplication holding it goes away */
-static void redirect_clear(void)
+/* Sends the full combined active F2 redirect table across all g_dups[] (empty table clears it). */
+static void redirect_sync(struct conn_ref *cr)
 {
+    if (!cr || InterlockedCompareExchange(&cr->dead, 0, 0)) return;
+    struct {
+        struct plh_input_redirect_hdr h;
+        struct plh_redirect r[MAXDUP];
+    } rd;
+    memset(&rd, 0, sizeof rd);
     glock();
-    int last = --g_redirect_users <= 0;
-    if (last) g_redirect_users = 0;
+    for (int i = 0; i < MAXDUP; i++) {
+        if (g_dups[i] && g_dups[i]->redirect && g_dups[i]->conn == cr)
+            rd.r[rd.h.count++] = g_dups[i]->redir;
+    }
     LeaveCriticalSection(&g_lock);
-    plog("input redirect %s", last ? "cleared (last holder)" : "kept (another duplication holds it)");
-    if (!last) return;
-    struct plh_input_redirect_hdr h = { 0, 0 };
-    if (g_conn) plh_conn_send(g_conn, PLH_MSG_INPUT_REDIRECT, &h, sizeof h);
+    uint32_t sz = (uint32_t)(sizeof(rd.h) + rd.h.count * sizeof(rd.r[0]));
+    int rc = plh_conn_send(cr->c, PLH_MSG_INPUT_REDIRECT, &rd, sz);
+    plog("input redirect synced (%u active entries, rc=%d)", rd.h.count, rc);
 }
 
 /* VOUT_CREATE (or join the existing output) and take a reference; reply in *vr */
@@ -680,7 +1059,14 @@ static int vout_ref(struct plh_conn *c, struct plh_vout_create_reply *vr, uint32
     struct plh_vout_create rq = { w, h, 0, 0 };
     uint32_t n = 0;
     int r = plh_conn_request(c, PLH_MSG_VOUT_CREATE, &rq, sizeof rq, vr, sizeof *vr, &n, 15000);
-    if (r) { plog("VOUT_CREATE failed (%d)", r); glock(); if (g_vout_users > 0) g_vout_users--; LeaveCriticalSection(&g_lock); }
+    if (!r && n < sizeof *vr) r = PLH_E_PROTO;
+    if (r) {
+        plog("VOUT_CREATE failed (%d)", r);
+        glock();
+        if (g_vout_users > 0) g_vout_users--;
+        if (g_vout_users == 0 && g_grace_armed && g_grace_evt) SetEvent(g_grace_evt);
+        LeaveCriticalSection(&g_lock);
+    }
     return r;
 }
 
@@ -688,23 +1074,38 @@ static HRESULT do_duplicate(IDXGIOutput *out, IUnknown *device, const char *vari
 {
     if (!out || !device || !pdup) return E_INVALIDARG;
     *pdup = NULL;
-    struct plh_conn *c = bridge();
-    if (!c) return DXGI_ERROR_UNSUPPORTED;
+    struct conn_ref *cr = bridge();
+    if (!cr) return DXGI_ERROR_UNSUPPORTED;
+    struct plh_conn *c = cr->c;
     ID3D11Device *dev = NULL;
     if (FAILED(IUnknown_QueryInterface(device, &IID_ID3D11Device, (void **)&dev))) {
         plog("%s: the device is not an ID3D11Device", variant);
+        conn_ref_put(cr);
         return DXGI_ERROR_UNSUPPORTED;
     }
     uint8_t lbuf[sizeof(struct plh_cap_output_list) + 16 * sizeof(struct plh_cap_output)];
     uint32_t ll = 0;
-    if (plh_conn_request(c, PLH_MSG_CAP_LIST_OUTPUTS, NULL, 0, lbuf, sizeof lbuf, &ll, 5000)) { ID3D11Device_Release(dev); return DXGI_ERROR_UNSUPPORTED; }
-    const struct plh_cap_output_list *lst = (void *)lbuf;
-    const struct plh_cap_output *bo = (void *)(lbuf + sizeof *lst);
+    if (plh_conn_request(c, PLH_MSG_CAP_LIST_OUTPUTS, NULL, 0, lbuf, sizeof lbuf, &ll, 5000) ||
+        ll < sizeof(struct plh_cap_output_list)) {
+        ID3D11Device_Release(dev);
+        conn_ref_put(cr);
+        return DXGI_ERROR_UNSUPPORTED;
+    }
+    const struct plh_cap_output_list *lst = (const void *)lbuf;
+    if (lst->count > 16 || ll < sizeof(*lst) + (size_t)lst->count * sizeof(struct plh_cap_output)) {
+        plog("%s: malformed CAP_LIST_OUTPUTS reply (len=%u count=%u)", variant, ll, lst->count);
+        ID3D11Device_Release(dev);
+        conn_ref_put(cr);
+        return DXGI_ERROR_UNSUPPORTED;
+    }
+    const struct plh_cap_output *bo = (const void *)(lbuf + sizeof *lst);
     int which = -1, virt = 0, f2 = 0;
+    struct plh_redirect f2_redir;
+    memset(&f2_redir, 0, sizeof f2_redir);
     struct plh_cap_output phout;
     if (is_placeholder(out)) {                    /* the "Virtual display" entry: create the KWin output */
         struct plh_vout_create_reply vr;
-        if (vout_ref(c, &vr, 0, 0)) { ID3D11Device_Release(dev); return DXGI_ERROR_UNSUPPORTED; }
+        if (vout_ref(c, &vr, 0, 0)) { ID3D11Device_Release(dev); conn_ref_put(cr); return DXGI_ERROR_UNSUPPORTED; }
         memset(&phout, 0, sizeof phout);
         phout.output_id = vr.output_id; phout.x = vr.x; phout.y = vr.y; phout.width = vr.width; phout.height = vr.height;
         phout.refresh_mhz = vr.refresh_mhz; phout.flags = PLH_CAP_OUTPUT_VIRTUAL;
@@ -714,35 +1115,45 @@ static HRESULT do_duplicate(IDXGIOutput *out, IUnknown *device, const char *vari
     } else if (f2_wanted(c)) {                    /* F2: every real screen is off -> show the virtual one instead */
         DXGI_OUTPUT_DESC od;
         uint32_t fw = 0, fh = 0;
-        if (SUCCEEDED(IDXGIOutput_GetDesc(out, &od))) {
+        int have_desc = SUCCEEDED(IDXGIOutput_GetDesc(out, &od));
+        if (have_desc) {
             fw = (uint32_t)(od.DesktopCoordinates.right - od.DesktopCoordinates.left);
             fh = (uint32_t)(od.DesktopCoordinates.bottom - od.DesktopCoordinates.top);
-        } else memset(&od, 0, sizeof od);
+        } else {
+            memset(&od, 0, sizeof od);
+        }
         struct plh_vout_create_reply vr;
-        if (vout_ref(c, &vr, fw, fh)) { ID3D11Device_Release(dev); return DXGI_ERROR_UNSUPPORTED; }
+        if (vout_ref(c, &vr, fw, fh)) { ID3D11Device_Release(dev); conn_ref_put(cr); return DXGI_ERROR_UNSUPPORTED; }
         memset(&phout, 0, sizeof phout);
         phout.output_id = vr.output_id; phout.x = vr.x; phout.y = vr.y; phout.width = vr.width; phout.height = vr.height;
         phout.refresh_mhz = vr.refresh_mhz; phout.flags = PLH_CAP_OUTPUT_VIRTUAL;
         snprintf(phout.name, sizeof phout.name, "%s", vr.name);
         virt = 1; which = 0; bo = &phout;
-        struct { struct plh_input_redirect_hdr h; struct plh_redirect r; } rd = { { 1, 0 }, {
-            { od.DesktopCoordinates.left, od.DesktopCoordinates.top, od.DesktopCoordinates.right, od.DesktopCoordinates.bottom },
-            { vr.x, vr.y, vr.x + (int32_t)vr.width, vr.y + (int32_t)vr.height } } };
-        if (plh_conn_send(c, PLH_MSG_INPUT_REDIRECT, &rd, sizeof rd) == 0) { f2 = 1; glock(); g_redirect_users++; LeaveCriticalSection(&g_lock); }
-        plog("F2: real screens off, %s duplicates the virtual output; input redirect Windows %ld,%ld,%ld,%ld -> KWin %d,%d,%d,%d (sent=%d)",
-             variant, rd.r.from.left, rd.r.from.top, rd.r.from.right, rd.r.from.bottom, rd.r.to.left, rd.r.to.top, rd.r.to.right, rd.r.to.bottom, f2);
+        if (have_desc) {
+            f2 = 1;
+            f2_redir.from = (struct plh_rect){ od.DesktopCoordinates.left, od.DesktopCoordinates.top,
+                                               od.DesktopCoordinates.right, od.DesktopCoordinates.bottom };
+            f2_redir.to = (struct plh_rect){ vr.x, vr.y, vr.x + (int32_t)vr.width, vr.y + (int32_t)vr.height };
+            plog("F2: real screens off, %s duplicates the virtual output; input redirect Windows %ld,%ld,%ld,%ld -> KWin %d,%d,%d,%d",
+                 variant, (long)f2_redir.from.left, (long)f2_redir.from.top, (long)f2_redir.from.right, (long)f2_redir.from.bottom,
+                 f2_redir.to.left, f2_redir.to.top, f2_redir.to.right, f2_redir.to.bottom);
+        } else {
+            plog("F2: real screens off, %s duplicates the virtual output (GetDesc failed, no input redirect)", variant);
+        }
     } else if (!lst->count || !match_output(out, bo, (int)lst->count, &which, NULL, NULL)) {
         plog("%s: no bridge output matches", variant);
         ID3D11Device_Release(dev);
+        conn_ref_put(cr);
         return DXGI_ERROR_UNSUPPORTED;
     } else if (bo[which].flags & PLH_CAP_OUTPUT_VIRTUAL) {   /* Wine now lists the real virtual output */
         struct plh_vout_create_reply vr;
-        if (vout_ref(c, &vr, 0, 0)) { ID3D11Device_Release(dev); return DXGI_ERROR_UNSUPPORTED; }
+        if (vout_ref(c, &vr, 0, 0)) { ID3D11Device_Release(dev); conn_ref_put(cr); return DXGI_ERROR_UNSUPPORTED; }
         virt = 1;
     }
     struct dup *d = calloc(1, sizeof *d);
-    if (!d) { if (f2) redirect_clear(); if (virt) vout_unref(); ID3D11Device_Release(dev); return E_OUTOFMEMORY; }
-    d->virt = virt; d->redirect = f2;
+    if (!d) { if (virt) vout_unref(); ID3D11Device_Release(dev); conn_ref_put(cr); return E_OUTOFMEMORY; }
+    d->conn = cr;
+    d->virt = virt; d->redirect = f2; d->redir = f2_redir;
     d->iface.lpVtbl = (IDXGIOutputDuplicationVtbl *)&g_dvtbl; d->ref = 1; d->dev = dev;
     InitializeCriticalSection(&d->cs); InitializeConditionVariable(&d->cv);
     struct plh_cap_open op = { bo[which].output_id, PLH_CAP_BACKEND_AUTO, PLH_CAP_F_CURSOR_METADATA, 0, 4, PLH_FMT_BGRA8 };
@@ -756,6 +1167,16 @@ static HRESULT do_duplicate(IDXGIOutput *out, IUnknown *device, const char *vari
         if (r != PLH_E_NOENT) plog("%s: CAP_OPEN of the new virtual output succeeded after %d retries", variant, tries + 1);
     }
     if (r && r != PLH_E_AGAIN) { plog("%s: CAP_OPEN error %d", variant, r); goto fail; }
+    if (rl < sizeof d->rep || d->rep.slot_count == 0 || d->rep.slot_count > PLH_CAP_MAX_SLOTS ||
+        d->rep.width == 0 || d->rep.height == 0 || d->rep.stride < d->rep.width * 4 ||
+        (uint64_t)d->rep.stride * d->rep.height > d->rep.slot_size ||
+        d->rep.slot_offset > d->rep.shm_size ||
+        (uint64_t)d->rep.slot_count * d->rep.slot_size > d->rep.shm_size - d->rep.slot_offset ||
+        d->rep.cursor_offset > d->rep.shm_size ||
+        2ull * d->rep.cursor_size > d->rep.shm_size - d->rep.cursor_offset) {
+        plog("%s: invalid CAP_OPEN geometry/SHM layout", variant);
+        goto fail_close;
+    }
     if (plh_shm_map(&d->shm, d->rep.shm_name, d->rep.shm_size)) { plog("%s: shm %s", variant, d->rep.shm_name); goto fail_close; }
     ID3D11Device_GetImmediateContext(dev, &d->ctx);
     if (SUCCEEDED(ID3D11DeviceContext_QueryInterface(d->ctx, &IID_ID3D10Multithread, (void **)&d->mt)))
@@ -775,6 +1196,7 @@ static HRESULT do_duplicate(IDXGIOutput *out, IUnknown *device, const char *vari
     if (slot >= 0) g_dups[slot] = d;
     LeaveCriticalSection(&g_lock);
     if (slot < 0) { plog("%s: too many duplications", variant); goto fail_close; }
+    if (d->redirect) redirect_sync(cr);
     d->t_open = GetTickCount64(); d->open_tid = GetCurrentThreadId(); d->out_obj = (void *)out;
     snprintf(d->out_name, sizeof d->out_name, "%s%s", bo[which].name, is_placeholder(out) ? " via placeholder" : "");
     dlog("%s: IDXGIOutput %p%s virt=%d f2=%d bridge output id %u", variant, (void *)out, is_placeholder(out) ? " PLACEHOLDER" : "", virt, f2, bo[which].output_id);
@@ -789,7 +1211,7 @@ fail:
     if (d->mt) ID3D10Multithread_Release(d->mt);
     if (d->ctx) ID3D11DeviceContext_Release(d->ctx);
     ID3D11Device_Release(dev);
-    if (d->redirect) redirect_clear();
+    conn_ref_put(cr);
     if (d->virt) vout_unref();
     DeleteCriticalSection(&d->cs); free(d);
     return DXGI_ERROR_UNSUPPORTED;
@@ -821,56 +1243,72 @@ static HRESULT STDMETHODCALLTYPE my_DuplicateOutput1(IDXGIOutput5 *s, IUnknown *
     return hr;
 }
 
-static volatile LONG g_patched;
+static INIT_ONCE g_patch_once = INIT_ONCE_STATIC_INIT;
 static void patch_slot(void **vt, size_t idx, void *fn, void **orig)
 {
     DWORD old;
     if (!VirtualProtect(&vt[idx], sizeof(void *), PAGE_READWRITE, &old)) { plog("VirtualProtect failed"); return; }
     if (orig) *orig = vt[idx];
-    vt[idx] = fn;
+    InterlockedExchangePointer(&vt[idx], fn);
     VirtualProtect(&vt[idx], sizeof(void *), old, &old);
 }
-static void install_patch(IUnknown *factory)
+static BOOL CALLBACK install_patch_once(PINIT_ONCE once, PVOID param, PVOID *ctx)
 {
-    if (g_patched) return;
+    (void)once; (void)ctx;
+    IUnknown *factory = (IUnknown *)param;
     IDXGIFactory *f = NULL; IDXGIAdapter *a = NULL; IDXGIOutput *o = NULL; IDXGIOutput1 *o1 = NULL;
-    if (FAILED(IUnknown_QueryInterface(factory, &IID_IDXGIFactory, (void **)&f))) return;
+    if (FAILED(IUnknown_QueryInterface(factory, &IID_IDXGIFactory, (void **)&f))) return FALSE;
+    BOOL ok = FALSE;
     if (SUCCEEDED(IDXGIFactory_EnumAdapters(f, 0, &a)) && SUCCEEDED(IDXGIAdapter_EnumOutputs(a, 0, &o)) &&
         SUCCEEDED(IDXGIOutput_QueryInterface(o, &IID_IDXGIOutput1, (void **)&o1))) {
-        if (InterlockedCompareExchange(&g_patched, 1, 0) == 0) {
-            void **vt = *(void ***)o1;
-            size_t i1 = offsetof(IDXGIOutput1Vtbl, DuplicateOutput) / sizeof(void *);
-            patch_slot(vt, i1, (void *)my_DuplicateOutput, (void **)&g_orig_dup);
-            IDXGIOutput5 *o5 = NULL;
-            if (SUCCEEDED(IDXGIOutput1_QueryInterface(o1, &IID_IDXGIOutput5, (void **)&o5))) {
-                void **vt5 = *(void ***)o5;
-                size_t i5 = offsetof(IDXGIOutput5Vtbl, DuplicateOutput1) / sizeof(void *);
-                patch_slot(vt5, i5, (void *)my_DuplicateOutput1, (void **)&g_orig_dup1);
-                IDXGIOutput5_Release(o5);
-            }
-            patch_slot(vt, offsetof(IDXGIOutputVtbl, GetDesc) / sizeof(void *), (void *)my_GetDesc, (void **)&g_orig_getdesc);
-            IDXGIOutput6 *o6 = NULL;
-            if (SUCCEEDED(IDXGIOutput1_QueryInterface(o1, &IID_IDXGIOutput6, (void **)&o6))) {
-                void **vt6 = *(void ***)o6;
-                patch_slot(vt6, offsetof(IDXGIOutput6Vtbl, GetDesc1) / sizeof(void *), (void *)my_GetDesc1, (void **)&g_orig_getdesc1);
-                IDXGIOutput6_Release(o6);
-            }
-            void **avt = *(void ***)a;
-            patch_slot(avt, offsetof(IDXGIAdapterVtbl, EnumOutputs) / sizeof(void *), (void *)my_EnumOutputs, (void **)&g_orig_enumout);
-            IDXGIAdapter_AddRef(a);
-            g_adapter = a;
-            plog("DXVK output vtable patched (Output1%s) + GetDesc/GetDesc1 + Adapter::EnumOutputs", g_orig_dup1 ? " + Output5" : "");
-            vd_refresh();
-            if (g_conn && InterlockedCompareExchange(&g_watch_started, 1, 0) == 0) {
-                HANDLE th = CreateThread(NULL, 0, vd_watcher, NULL, 0, NULL);
-                if (th) CloseHandle(th);
-            }
+        HMODULE self = NULL;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                           (LPCWSTR)&install_patch, &self);
+        void **vt = *(void ***)o1;
+        size_t i1 = offsetof(IDXGIOutput1Vtbl, DuplicateOutput) / sizeof(void *);
+        patch_slot(vt, i1, (void *)my_DuplicateOutput, (void **)&g_orig_dup);
+        IDXGIOutput5 *o5 = NULL;
+        if (SUCCEEDED(IDXGIOutput1_QueryInterface(o1, &IID_IDXGIOutput5, (void **)&o5))) {
+            void **vt5 = *(void ***)o5;
+            size_t i5 = offsetof(IDXGIOutput5Vtbl, DuplicateOutput1) / sizeof(void *);
+            patch_slot(vt5, i5, (void *)my_DuplicateOutput1, (void **)&g_orig_dup1);
+            IDXGIOutput5_Release(o5);
         }
+        patch_slot(vt, offsetof(IDXGIOutputVtbl, GetDesc) / sizeof(void *), (void *)my_GetDesc, (void **)&g_orig_getdesc);
+        IDXGIOutput6 *o6 = NULL;
+        if (SUCCEEDED(IDXGIOutput1_QueryInterface(o1, &IID_IDXGIOutput6, (void **)&o6))) {
+            void **vt6 = *(void ***)o6;
+            patch_slot(vt6, offsetof(IDXGIOutput6Vtbl, GetDesc1) / sizeof(void *), (void *)my_GetDesc1, (void **)&g_orig_getdesc1);
+            IDXGIOutput6_Release(o6);
+        }
+        IDXGIAdapter_AddRef(a);
+        InterlockedExchangePointer((PVOID *)&g_adapter, a);
+        void **avt = *(void ***)a;
+        patch_slot(avt, offsetof(IDXGIAdapterVtbl, EnumOutputs) / sizeof(void *), (void *)my_EnumOutputs, (void **)&g_orig_enumout);
+        plog("DXVK output vtable patched (Output1%s) + GetDesc/GetDesc1 + Adapter::EnumOutputs", g_orig_dup1 ? " + Output5" : "");
+        glock();
+        if (!g_vd_evt) g_vd_evt = CreateEventW(NULL, FALSE, FALSE, NULL);
+        LeaveCriticalSection(&g_lock);
+        vd_refresh();
+        glock();
+        int have_conn = (g_cref != NULL);
+        LeaveCriticalSection(&g_lock);
+        if (have_conn && InterlockedCompareExchange(&g_watch_started, 1, 0) == 0) {
+            HANDLE th = CreateThread(NULL, 0, vd_watcher, NULL, 0, NULL);
+            if (th) CloseHandle(th);
+        }
+        ok = TRUE;
         IDXGIOutput1_Release(o1);
     }
     if (o) IDXGIOutput_Release(o);
     if (a) IDXGIAdapter_Release(a);
     IDXGIFactory_Release(f);
+    return ok;
+}
+static void install_patch(IUnknown *factory)
+{
+    if (!factory) return;
+    InitOnceExecuteOnce(&g_patch_once, install_patch_once, factory, NULL);
 }
 
 /* ---------- exports ---------- */

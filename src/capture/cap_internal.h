@@ -10,6 +10,8 @@
 int cap_outputs_query(struct plh_cap_output *out, int max);
 int cap_outputs_query_wl(struct plh_cap_output *out, int max);
 int cap_outputs_query_x11(struct plh_cap_output *out, int max);
+int cap_outputs_wl_init(void (*on_change)(void));
+void cap_outputs_wl_fini(void);
 uint32_t cap_stable_id(const char *name);
 
 struct cap_stream;
@@ -20,8 +22,13 @@ void cap_kwin_vout_stop(void);
 int  cap_kwin_vout_alive(void);
 void cap_vout_handle(struct plh_client *c, const struct plh_msg_hdr *h, const void *p);
 void cap_vout_client_gone(struct plh_client *c);
+void cap_vout_stream_closed(void);
+void cap_vout_subscribe(struct plh_client *c);
+void cap_vout_broadcast_state(void);
+void cap_vout_on_outputs_changed(void);
 void cap_vout_fini(void);
 int  cap_vout_init(void);   /* starts the no-output keeper */
+int  cap_has_virtual_stream(void);
 #define CAP_VOUT_CONNECTOR "Virtual-" PLH_VOUT_NAME
 
 struct cap_backend_ops {
@@ -42,6 +49,19 @@ int cap_token_load(const char *out, char *tok, size_t n);
 int cap_token_save(const char *out, const char *tok);
 int cap_detect_order(const struct cap_backend_ops **order, int max);
 
+struct cap_slot_dmabuf {
+    int      has_dmabuf;
+    uint32_t drm_fourcc;
+    uint32_t width, height;
+    uint64_t modifier;
+    int      num_planes;
+    int      fd[4];
+    uint32_t offset[4];
+    uint32_t pitch[4];
+    uint64_t obj_size[4];
+    uint64_t buf_key;
+};
+
 struct cap_stream {
     uint32_t            id;
     struct plh_client  *client;
@@ -58,6 +78,12 @@ struct cap_stream {
     uint64_t            slot_offset, cursor_offset;
     uint32_t            cursor_size, cursor_max;
     uint8_t             slot_held[PLH_CAP_MAX_SLOTS]; /* 1 = held by the client */
+    uint64_t            slot_frame_id[PLH_CAP_MAX_SLOTS];
+    uint32_t            slot_format[PLH_CAP_MAX_SLOTS];
+    uint32_t            slot_enc_ref[PLH_CAP_MAX_SLOTS];
+    struct cap_slot_dmabuf slot_dmabuf[PLH_CAP_MAX_SLOTS];
+    uint32_t            total_enc_refs;
+    int                 dead;
     int                 writing;   /* slot being written or -1 */
     uint32_t            next_slot;
     uint64_t            frame_no;
@@ -66,12 +92,18 @@ struct cap_stream {
     uint64_t            last_sent_ns;
     uint32_t            cursor_serial;
     struct plh_cap_cursor last_cursor;
+    int                 opened;
+    int                 pending_state;
+    struct plh_cap_state deferred_state;
     struct cap_stream  *next;
 };
 
 /* API for backends (loop thread only) */
 /* Returns a pointer to a free slot (stride = s->stride) or NULL (client saturated: drop the frame) */
 uint8_t *cap_stream_begin_frame(struct cap_stream *s, uint32_t *slot_out);
+void     cap_stream_attach_dmabuf(struct cap_stream *s, uint32_t slot, const struct plh_cap_frame_view *dmabuf);
+void     cap_stream_commit_frame_dirty(struct cap_stream *s, uint32_t slot, uint64_t pts_ns, uint32_t flags,
+                                       const struct plh_rect *dirty, uint32_t ndirty);
 void     cap_stream_commit_frame(struct cap_stream *s, uint32_t slot, uint64_t pts_ns, uint32_t flags);
 void     cap_stream_drop_frame(struct cap_stream *s);
 /* Cursor: BGRA8 pixels (NULL if unchanged). x,y relative to the output (hotspot). */

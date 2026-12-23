@@ -7,21 +7,42 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include "cap_internal.h"
 
 #define MOD "vout"
 #define MAX_OWNERS 16
+#define MAX_SUBSCRIBERS 32
+#define CREATE_POLL_NS 100000000ull /* 100 ms */
+#define CREATE_MAX_POLLS 60         /* 6 s max */
+
+struct vout_waiter {
+    struct plh_client *client;
+    struct plh_msg_hdr hdr;
+};
 
 static struct plh_client *owners[MAX_OWNERS];
 static int nowners;
+static struct plh_client *subs[MAX_SUBSCRIBERS];
+static int nsubs;
 static struct plh_vout_create_reply cur; /* valid while cap_kwin_vout_alive() */
+
+/* Async creation state machine (non-blocking timer, never stalls the event loop) */
+static int creating;
+static int create_tfd = -1;
+static int create_polls;
+static int create_ok;
+static int create_stable;
+static struct plh_vout_create_reply create_prev;
+static struct vout_waiter waiters[MAX_OWNERS];
+static int nwaiters;
+
 /* Keeper: with PLH_VIRTUAL_DISPLAY_AUTO on and no real output at all (screens asleep and gone, e.g. while the
  * session is locked), Wine has no monitor and Parsec drops every client after a few seconds. The bridge then
  * owns a virtual output itself, so Wine lists it and F2 shows it. The lock screen covers it like any output. */
 static char keeper_tag;
 #define KEEPER ((struct plh_client *)(void *)&keeper_tag)
 static int keeper_zero_ticks;
+static int keeper_tfd = -1;
 
 static int env_flag(const char *n)
 {
@@ -29,22 +50,38 @@ static int env_flag(const char *n)
     return v && v[0] && strcmp(v, "0") && strcmp(v, "false") && strcmp(v, "no");
 }
 
+/* Proportional clamping to H.264 encoder limits (4096x2304, even sizes only: odd NV12 resets the GPU). */
+static void clamp_vout_size(uint32_t *wp, uint32_t *hp)
+{
+    uint32_t w = *wp, h = *hp;
+    if (w > PLH_VOUT_MAX_WIDTH) {
+        h = (uint32_t)((uint64_t)h * PLH_VOUT_MAX_WIDTH / w);
+        w = PLH_VOUT_MAX_WIDTH;
+    }
+    if (h > PLH_VOUT_MAX_HEIGHT) {
+        w = (uint32_t)((uint64_t)w * PLH_VOUT_MAX_HEIGHT / h);
+        h = PLH_VOUT_MAX_HEIGHT;
+    }
+    *wp = w & ~1u;
+    *hp = h & ~1u;
+}
+
 static void parse_mode(uint32_t *w, uint32_t *h, uint32_t *r)
 {
-    unsigned ww = 1920, hh = 1080, rr = 60;
+    uint32_t ww = 1920, hh = 1080, rr = 60;
     const char *m = getenv("PLH_VIRTUAL_DISPLAY_MODE");
     if (m && m[0]) {
         unsigned a = 0, b = 0, c = 0;
         int n = sscanf(m, "%ux%u@%u", &a, &b, &c);
-        if (n >= 2 && a >= 320 && b >= 200 && a <= 8192 && b <= 8192) { ww = a; hh = b; if (n == 3 && c >= 24 && c <= 240) rr = c; }
-        else PLH_WARN(MOD, "bad PLH_VIRTUAL_DISPLAY_MODE '%s', using 1920x1080", m);
+        if (n >= 2 && a >= 320 && b >= 200 && a <= 8192 && b <= 8192) {
+            ww = a; hh = b;
+            if (n == 3 && c >= 24 && c <= 240) rr = c;
+        } else {
+            PLH_WARN(MOD, "bad PLH_VIRTUAL_DISPLAY_MODE '%s', using 1920x1080", m);
+        }
     }
-    if (ww > PLH_VOUT_MAX_WIDTH) {   /* H.264 limit of the encoder */
-        hh = (unsigned)((unsigned long long)hh * PLH_VOUT_MAX_WIDTH / ww) & ~1u;
-        ww = PLH_VOUT_MAX_WIDTH;
-    }
-    if (hh > PLH_VOUT_MAX_HEIGHT) hh = PLH_VOUT_MAX_HEIGHT;
-    *w = ww & ~1u; *h = hh & ~1u; *r = rr * 1000;
+    clamp_vout_size(&ww, &hh);
+    *w = ww; *h = hh; *r = rr * 1000;
 }
 
 static int find_virtual(struct plh_vout_create_reply *r)
@@ -61,74 +98,203 @@ static int find_virtual(struct plh_vout_create_reply *r)
     return 0;
 }
 
-static void lost(void)
-{
-    PLH_WARN(MOD, "virtual output lost (KWin closed it)");
-    memset(&cur, 0, sizeof cur);
-}
-
 static int owner_idx(struct plh_client *c)
 {
     for (int i = 0; i < nowners; i++) if (owners[i] == c) return i;
     return -1;
 }
 
-static void drop_if_unowned(void)
+static int waiter_has(struct plh_client *c)
 {
-    if (nowners == 0 && cap_kwin_vout_alive()) {
-        cap_kwin_vout_stop();
-        memset(&cur, 0, sizeof cur);
-        PLH_INFO(MOD, "virtual output removed");
+    for (int i = 0; i < nwaiters; i++) if (waiters[i].client == c) return 1;
+    return 0;
+}
+
+static void create_cancel_timer(void)
+{
+    if (create_tfd >= 0) {
+        plh_timer_del(create_tfd);
+        create_tfd = -1;
+    }
+    creating = 0;
+}
+
+static void fail_waiters(int rc)
+{
+    struct vout_waiter ws[MAX_OWNERS];
+    int nw = nwaiters;
+    if (nw > 0) memcpy(ws, waiters, (size_t)nw * sizeof ws[0]);
+    nwaiters = 0;
+    for (int i = 0; i < nw; i++) {
+        if (ws[i].client == KEEPER)
+            PLH_WARN(MOD, "keeper: no real output, cannot create the virtual output (%d)", rc);
+        else if (ws[i].hdr.seq)
+            plh_reply_error(ws[i].client, &ws[i].hdr, rc, "cannot create the virtual output (%d)", rc);
     }
 }
 
-static int create(struct plh_client *c, const struct plh_vout_create *rq, struct plh_vout_create_reply *rep)
+static void drop_if_unowned(void)
 {
-    if (!cap_kwin_vout_alive()) {
-        uint32_t w, h, r;
-        parse_mode(&w, &h, &r);
-        if (rq->width && rq->height) {
-            w = rq->width; h = rq->height;
-            if (w < 320 || h < 200 || w > 16384 || h > 16384) return PLH_E_INVAL;
-        }
-        /* encoder limits: H.264 hardware max 4096x2304, even sizes only (odd NV12 textures reset the GPU) */
-        uint32_t w0 = w, h0 = h;
-        if (w > PLH_VOUT_MAX_WIDTH) w = PLH_VOUT_MAX_WIDTH;
-        if (h > PLH_VOUT_MAX_HEIGHT) h = PLH_VOUT_MAX_HEIGHT;
-        w &= ~1u; h &= ~1u;
-        if (w < 320 || h < 200) return PLH_E_INVAL;
-        if (w != w0 || h != h0) PLH_WARN(MOD, "virtual output size %ux%u adjusted to %ux%u (even, max %ux%u)", w0, h0, w, h,
-                                          PLH_VOUT_MAX_WIDTH, PLH_VOUT_MAX_HEIGHT);
+    if (nowners == 0 && !creating && !cap_has_virtual_stream() && cap_kwin_vout_alive()) {
+        cap_kwin_vout_stop();
         memset(&cur, 0, sizeof cur);
-        int rc = cap_kwin_vout_start(PLH_VOUT_NAME, PLH_VOUT_DESCRIPTION, w, h, lost);
-        if (rc) return rc;
-        /* the output shows up asynchronously: poll the compositor (<= 3 s) */
-        /* KWin first shows the output at 0,0 and then moves it right of the others: wait until the rect is
-         * stable for 3 consecutive polls (or give up waiting after 3 s and report the last rect) */
-        int ok = 0, stable = 0;
-        struct plh_vout_create_reply prev = { 0 };
-        for (int i = 0; i < 60 && stable < 3 && cap_kwin_vout_alive(); i++) {
-            struct plh_vout_create_reply now = { 0 };
-            if (find_virtual(&now)) {
-                ok = 1;
-                cur = now;
-                stable = (now.x == prev.x && now.y == prev.y && now.width == prev.width && now.height == prev.height) ? stable + 1 : 0;
-                prev = now;
+        PLH_INFO(MOD, "virtual output removed");
+        cap_vout_broadcast_state();
+    }
+}
+
+static void lost(void)
+{
+    PLH_WARN(MOD, "virtual output lost (KWin closed it)");
+    memset(&cur, 0, sizeof cur);
+    nowners = 0;
+    if (creating) {
+        create_cancel_timer();
+        fail_waiters(PLH_E_IO);
+    }
+    cap_vout_broadcast_state();
+}
+
+static void finish_create_ok(void)
+{
+    struct vout_waiter ws[MAX_OWNERS];
+    int nw = nwaiters;
+    if (nw > 0) memcpy(ws, waiters, (size_t)nw * sizeof ws[0]);
+    nwaiters = 0;
+    PLH_INFO(MOD, "virtual output created: %s %d,%d %ux%u", cur.name, cur.x, cur.y, cur.width, cur.height);
+    for (int i = 0; i < nw; i++) {
+        struct plh_client *c = ws[i].client;
+        if (owner_idx(c) < 0) {
+            if (nowners >= MAX_OWNERS) {
+                if (c != KEEPER && ws[i].hdr.seq)
+                    plh_reply_error(c, &ws[i].hdr, PLH_E_BUSY, "too many virtual output owners");
+                continue;
             }
-            if (stable < 3) { struct timespec ts = { 0, 100 * 1000000L }; nanosleep(&ts, NULL); }
+            owners[nowners++] = c;
         }
-        if (!ok) { cap_kwin_vout_stop(); memset(&cur, 0, sizeof cur); return PLH_E_IO; }
-        PLH_INFO(MOD, "virtual output created: %s %d,%d %ux%u", cur.name, cur.x, cur.y, cur.width, cur.height);
-    } else {
+        if (c == KEEPER) {
+            PLH_INFO(MOD, "keeper: no real output, holding the virtual output %s %d,%d %ux%u",
+                     cur.name, cur.x, cur.y, cur.width, cur.height);
+        } else if (ws[i].hdr.seq) {
+            struct plh_vout_create_reply rep = cur;
+            rep.status = PLH_OK;
+            plh_reply(c, &ws[i].hdr, &rep, sizeof rep);
+        }
+    }
+    drop_if_unowned();
+    cap_vout_broadcast_state();
+}
+
+static void create_poll_tick(void *data)
+{
+    (void)data;
+    if (!creating) { create_cancel_timer(); return; }
+    if (!cap_kwin_vout_alive()) {
+        create_cancel_timer();
+        memset(&cur, 0, sizeof cur);
+        fail_waiters(PLH_E_IO);
+        return;
+    }
+    struct plh_vout_create_reply now = { 0 };
+    if (find_virtual(&now)) {
+        create_ok = 1;
+        cur = now;
+        create_stable = (now.x == create_prev.x && now.y == create_prev.y &&
+                         now.width == create_prev.width && now.height == create_prev.height)
+                        ? create_stable + 1 : 0;
+        create_prev = now;
+    }
+    create_polls++;
+    if (create_stable >= 3 || create_polls >= CREATE_MAX_POLLS) {
+        create_cancel_timer();
+        if (!create_ok) {
+            cap_kwin_vout_stop();
+            memset(&cur, 0, sizeof cur);
+            fail_waiters(PLH_E_IO);
+            return;
+        }
+        finish_create_ok();
+    }
+}
+
+static void request_create(struct plh_client *c, const struct plh_msg_hdr *h, const struct plh_vout_create *rq)
+{
+    if (creating) {
+        if (c == KEEPER && waiter_has(KEEPER)) return;
+        if (nwaiters >= MAX_OWNERS) {
+            if (c != KEEPER && h && h->seq) plh_reply_error(c, h, PLH_E_BUSY, "too many pending virtual output requests");
+            return;
+        }
+        waiters[nwaiters].client = c;
+        if (h) waiters[nwaiters].hdr = *h;
+        else memset(&waiters[nwaiters].hdr, 0, sizeof waiters[nwaiters].hdr);
+        nwaiters++;
+        return;
+    }
+    if (cap_kwin_vout_alive()) {
         find_virtual(&cur); /* refresh the rect */
+        if (owner_idx(c) < 0) {
+            if (nowners >= MAX_OWNERS) {
+                if (c != KEEPER && h && h->seq) plh_reply_error(c, h, PLH_E_BUSY, "too many virtual output owners");
+                return;
+            }
+            owners[nowners++] = c;
+        }
+        if (c == KEEPER) {
+            PLH_INFO(MOD, "keeper: no real output, holding the virtual output %s %d,%d %ux%u",
+                     cur.name, cur.x, cur.y, cur.width, cur.height);
+        } else if (h && h->seq) {
+            struct plh_vout_create_reply rep = cur;
+            rep.status = PLH_OK;
+            plh_reply(c, h, &rep, sizeof rep);
+        }
+        return;
     }
-    if (owner_idx(c) < 0) {
-        if (nowners >= MAX_OWNERS) return PLH_E_BUSY;
-        owners[nowners++] = c;
+
+    uint32_t w, h_px, r;
+    parse_mode(&w, &h_px, &r);
+    if (rq->width && rq->height) {
+        w = rq->width; h_px = rq->height;
+        if (w < 320 || h_px < 200 || w > 16384 || h_px > 16384) {
+            if (c != KEEPER && h && h->seq) plh_reply_error(c, h, PLH_E_INVAL, "invalid virtual output size");
+            return;
+        }
     }
-    *rep = cur;
-    rep->status = PLH_OK;
-    return PLH_OK;
+    uint32_t w0 = w, h0 = h_px;
+    clamp_vout_size(&w, &h_px);
+    if (w < 320 || h_px < 200) {
+        if (c != KEEPER && h && h->seq) plh_reply_error(c, h, PLH_E_INVAL, "invalid virtual output size");
+        return;
+    }
+    if (w != w0 || h_px != h0)
+        PLH_WARN(MOD, "virtual output size %ux%u adjusted to %ux%u (even, max %ux%u)",
+                 w0, h0, w, h_px, PLH_VOUT_MAX_WIDTH, PLH_VOUT_MAX_HEIGHT);
+    memset(&cur, 0, sizeof cur);
+    int rc = cap_kwin_vout_start(PLH_VOUT_NAME, PLH_VOUT_DESCRIPTION, w, h_px, lost);
+    if (rc) {
+        if (c == KEEPER) PLH_WARN(MOD, "keeper: no real output, cannot create the virtual output (%d)", rc);
+        else if (h && h->seq) plh_reply_error(c, h, rc, "cannot create the virtual output (%d)", rc);
+        return;
+    }
+    /* KWin first shows the output at 0,0 and then moves it right of the others: poll asynchronously until
+     * the rect is stable for 3 consecutive 100 ms ticks (or up to 6 s). */
+    creating = 1;
+    create_polls = 0;
+    create_ok = 0;
+    create_stable = 0;
+    memset(&create_prev, 0, sizeof create_prev);
+    nwaiters = 0;
+    waiters[0].client = c;
+    if (h) waiters[0].hdr = *h;
+    else memset(&waiters[0].hdr, 0, sizeof waiters[0].hdr);
+    nwaiters = 1;
+    create_tfd = plh_timer_add(CREATE_POLL_NS, CREATE_POLL_NS, create_poll_tick, NULL);
+    if (create_tfd < 0) {
+        creating = 0;
+        cap_kwin_vout_stop();
+        memset(&cur, 0, sizeof cur);
+        fail_waiters(PLH_E_IO);
+    }
 }
 
 /* real outputs: DPMS from the kernel (readable without privileges), connector name = KWin output name */
@@ -143,6 +309,13 @@ static int connector_dpms_on(const char *name)
         const char *dash = strchr(e->d_name, '-');
         if (strncmp(e->d_name, "card", 4) || !dash || strcmp(dash + 1, name) || strlen(dash + 1) != nl) continue;
         char p[300], buf[32] = "";
+        snprintf(p, sizeof p, "/sys/class/drm/%s/status", e->d_name);
+        FILE *sf = fopen(p, "r");
+        if (!sf) continue;
+        int connected = fgets(buf, sizeof buf, sf) && !strncmp(buf, "connected", 9);
+        fclose(sf);
+        if (!connected) continue;
+        buf[0] = 0;
         snprintf(p, sizeof p, "/sys/class/drm/%s/dpms", e->d_name);
         FILE *f = fopen(p, "r");
         if (!f) continue;
@@ -178,44 +351,87 @@ static void fill_state(struct plh_display_state *s)
     }
 }
 
+void cap_vout_subscribe(struct plh_client *c)
+{
+    if (!c) return;
+    for (int i = 0; i < nsubs; i++)
+        if (subs[i] == c) return;
+    if (nsubs < MAX_SUBSCRIBERS)
+        subs[nsubs++] = c;
+}
+
+void cap_vout_broadcast_state(void)
+{
+    if (nsubs == 0) return;
+    struct plh_display_state s;
+    fill_state(&s);
+    for (int i = 0; i < nsubs; i++)
+        plh_send_event(subs[i], PLH_MSG_DISPLAY_STATE, &s, sizeof s);
+}
+
+void cap_vout_on_outputs_changed(void)
+{
+    cap_vout_broadcast_state();
+}
+
 void cap_vout_handle(struct plh_client *c, const struct plh_msg_hdr *h, const void *p)
 {
     switch (h->type) {
     case PLH_MSG_VOUT_CREATE: {
         struct plh_vout_create rq = { 0 };
         memcpy(&rq, p, h->size < sizeof rq ? h->size : sizeof rq);
-        struct plh_vout_create_reply rep = { 0 };
         if (!env_flag("PLH_VIRTUAL_DISPLAY") && !env_flag("PLH_VIRTUAL_DISPLAY_AUTO")) {
             PLH_WARN(MOD, "VOUT_CREATE refused: PLH_VIRTUAL_DISPLAY and PLH_VIRTUAL_DISPLAY_AUTO are both off");
-            plh_reply_error(c, h, PLH_E_PERM, "virtual display disabled (PLH_VIRTUAL_DISPLAY=0)");
+            if (h->seq) plh_reply_error(c, h, PLH_E_PERM, "virtual display disabled (PLH_VIRTUAL_DISPLAY=0)");
             return;
         }
-        int rc = create(c, &rq, &rep);
-        if (rc) { plh_reply_error(c, h, rc, "cannot create the virtual output (%d)", rc); return; }
-        plh_reply(c, h, &rep, sizeof rep);
+        request_create(c, h, &rq);
         break;
     }
     case PLH_MSG_VOUT_DESTROY: {
         struct plh_vout_ref ref = { 0 };
         memcpy(&ref, p, h->size < sizeof ref ? h->size : sizeof ref);
         int i = owner_idx(c);
-        if (i < 0) { plh_reply_error(c, h, PLH_E_NOENT, "not an owner of a virtual output"); return; }
+        if (i < 0) {
+            if (h->seq) plh_reply_error(c, h, PLH_E_NOENT, "not an owner of a virtual output");
+            return;
+        }
         owners[i] = owners[--nowners];
         drop_if_unowned();
         if (h->seq) plh_reply(c, h, NULL, 0);
         break;
     }
     case PLH_MSG_DISPLAY_STATE: {
+        cap_vout_subscribe(c);
         struct plh_display_state s;
         fill_state(&s);
-        plh_reply(c, h, &s, sizeof s);
+        if (h->seq) plh_reply(c, h, &s, sizeof s);
         break;
     }
     }
 }
 
+static void remove_waiter(struct plh_client *c)
+{
+    int j = 0;
+    for (int i = 0; i < nwaiters; i++)
+        if (waiters[i].client != c) waiters[j++] = waiters[i];
+    nwaiters = j;
+    if (creating && nwaiters == 0 && nowners == 0) {
+        create_cancel_timer();
+        drop_if_unowned();
+    }
+}
+
 void cap_vout_client_gone(struct plh_client *c)
 {
+    for (int i = 0; i < nsubs; i++) {
+        if (subs[i] == c) {
+            subs[i] = subs[--nsubs];
+            break;
+        }
+    }
+    remove_waiter(c);
     int i = owner_idx(c);
     if (i < 0) return;
     owners[i] = owners[--nowners];
@@ -223,10 +439,16 @@ void cap_vout_client_gone(struct plh_client *c)
     drop_if_unowned();
 }
 
+void cap_vout_stream_closed(void)
+{
+    drop_if_unowned();
+}
+
 static int keeper_owned(void) { return owner_idx(KEEPER) >= 0; }
 
 static void keeper_release(const char *why)
 {
+    remove_waiter(KEEPER);
     int i = owner_idx(KEEPER);
     if (i < 0) return;
     owners[i] = owners[--nowners];
@@ -249,22 +471,27 @@ static void keeper_tick(void *data)
         int i = owner_idx(KEEPER);
         owners[i] = owners[--nowners];
     }
-    if (keeper_owned() || ++keeper_zero_ticks < 2) return;   /* two ticks in a row: not a hotplug blip */
+    if (keeper_owned() || waiter_has(KEEPER) || ++keeper_zero_ticks < 2) return;   /* two ticks in a row: not a hotplug blip */
     struct plh_vout_create rq = { 0 };
-    struct plh_vout_create_reply rep = { 0 };
-    int rc = create(KEEPER, &rq, &rep);
-    if (rc) PLH_WARN(MOD, "keeper: no real output, cannot create the virtual output (%d)", rc);
-    else PLH_INFO(MOD, "keeper: no real output, holding the virtual output %s %d,%d %ux%u", rep.name, rep.x, rep.y, rep.width, rep.height);
+    request_create(KEEPER, NULL, &rq);
 }
 
 int cap_vout_init(void)
 {
-    if (plh_timer_add(3000000000ull, 3000000000ull, keeper_tick, NULL) < 0) PLH_WARN(MOD, "keeper timer not started");
+    keeper_tfd = plh_timer_add(3000000000ull, 3000000000ull, keeper_tick, NULL);
+    if (keeper_tfd < 0) PLH_WARN(MOD, "keeper timer not started");
     return 0;
 }
 
 void cap_vout_fini(void)
 {
+    create_cancel_timer();
+    nwaiters = 0;
+    if (keeper_tfd >= 0) {
+        plh_timer_del(keeper_tfd);
+        keeper_tfd = -1;
+    }
     nowners = 0;
+    nsubs = 0;
     cap_kwin_vout_stop();
 }
