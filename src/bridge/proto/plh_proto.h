@@ -159,6 +159,7 @@ enum plh_pixel_format {
 
 #include "plh_proto_capture.h"
 #include "plh_proto_input.h"
+#include "plh_proto_clipboard.h"
 #include "../../encode/proto/plh_proto_encode.h"
 
 #endif /* PLH_PROTO_H */

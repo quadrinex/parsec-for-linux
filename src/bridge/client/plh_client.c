@@ -13,7 +13,22 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#if defined(__has_include)
+#if __has_include(<afunix.h>)
+#include <afunix.h>
+#define PLH_HAS_AFUNIX_H 1
+#endif
+#endif
 #include <windows.h>
+#ifndef PLH_HAS_AFUNIX_H
+#ifndef AF_UNIX
+#define AF_UNIX 1
+#endif
+struct sockaddr_un {
+    ADDRESS_FAMILY sun_family;
+    char sun_path[108];
+};
+#endif
 typedef SOCKET sock_t;
 #define BAD_SOCK INVALID_SOCKET
 typedef SRWLOCK lock_t;
@@ -535,7 +550,42 @@ int plh_conn_open(struct plh_conn **out, uint32_t client_kind, const char *name,
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) goto fail;
     c->wsa_started = 1;
+    const char *ft = getenv("PLH_BRIDGE_FORCE_TCP");
+    const char *pu = getenv("PLH_BRIDGE_PREFER_UNIX");
+    int force_tcp = ft && strcmp(ft, "1") == 0;
+    int prefer_unix = !force_tcp && pu && strcmp(pu, "1") == 0;
     int use_tcp = 1;
+    if (prefer_unix) {
+        char unix_sock[512], dos_sock[600];
+        struct sockaddr_un a;
+        int pl = snprintf(unix_sock, sizeof unix_sock, "%s/%s", dir, PLH_SOCKET_NAME);
+        if (pl > 0 && (size_t)pl < sizeof unix_sock &&
+            unix_to_dos(unix_sock, dos_sock, sizeof dos_sock) == 0 &&
+            strlen(dos_sock) < sizeof a.sun_path) {
+            sock_t us = socket(AF_UNIX, SOCK_STREAM, 0);
+            if (us != BAD_SOCK) {
+                memset(&a, 0, sizeof a);
+                a.sun_family = AF_UNIX;
+                memcpy(a.sun_path, dos_sock, strlen(dos_sock) + 1);
+                if (connect(us, (struct sockaddr *)&a, sizeof a) == 0) {
+                    c->s = us;
+                    c->tcp = 0;
+                    use_tcp = 0;
+                    /* Best-effort token load; harmless over AF_UNIX (SO_PEERCRED authenticates) */
+                    size_t tlen = 0;
+                    int tpl = snprintf(path, sizeof path, "%s/%s", dir, PLH_TOKEN_FILE);
+                    if (tpl > 0 && (size_t)tpl < sizeof path) {
+                        if (read_small_file(path, hello.token, sizeof hello.token, &tlen) < 0 ||
+                            tlen != PLH_TOKEN_SIZE) {
+                            memset(hello.token, 0, sizeof hello.token);
+                        }
+                    }
+                } else {
+                    sock_close(us);
+                }
+            }
+        }
+    }
 #else
     hello.pid = (uint32_t)getpid();
     const char *ft = getenv("PLH_BRIDGE_FORCE_TCP");

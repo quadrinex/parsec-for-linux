@@ -6,6 +6,8 @@ CC    ?= cc
 MINGW ?= x86_64-w64-mingw32-gcc
 CFLAGS ?= -O2 -g
 CFLAGS += -std=c11 -Wall -Wextra
+HARDEN_CFLAGS  := -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -Wformat -Wformat-security
+HARDEN_LDFLAGS := -pie -Wl,-z,relro,-z,now
 PECFLAGS := -O2 -std=c11 -Wall -Wextra
 
 SERVICE_SRCS :=
@@ -16,25 +18,35 @@ SERVICE_WL_PROTOCOLS :=
 # each module may provide src/<module>/service.mk (see src/bridge/README.md)
 -include $(wildcard $(ROOT)/src/*/service.mk)
 
-SRCS := $(ROOT)/src/bridge/bridge.c $(addprefix $(ROOT)/,$(SERVICE_SRCS))
+BRIDGE_REL_SRCS := src/bridge/bridge.c $(SERVICE_SRCS)
 WLGEN_H := $(patsubst %.xml,$(B)/gen/%-client-protocol.h,$(notdir $(SERVICE_WL_PROTOCOLS)))
 WLGEN_C := $(patsubst %.xml,$(B)/gen/%-protocol.c,$(notdir $(SERVICE_WL_PROTOCOLS)))
+BRIDGE_OBJS := $(patsubst %.c,$(B)/obj/%.o,$(BRIDGE_REL_SRCS)) $(patsubst $(B)/gen/%.c,$(B)/obj/gen/%.o,$(WLGEN_C))
 PKG_CFLAGS := $(if $(SERVICE_PKGS),$(shell pkg-config --cflags $(sort $(SERVICE_PKGS))))
 PKG_LIBS   := $(if $(SERVICE_PKGS),$(shell pkg-config --libs $(sort $(SERVICE_PKGS))))
 vpath %.xml $(sort $(dir $(addprefix $(ROOT)/,$(SERVICE_WL_PROTOCOLS))))
 
-CLIENT := $(ROOT)/src/bridge/client/plh_client.c
-HDRS := $(wildcard $(ROOT)/src/bridge/*.h $(ROOT)/src/bridge/proto/*.h $(ROOT)/src/bridge/client/*.h $(ROOT)/src/*/cap_internal.h) \
-	$(ROOT)/src/encode/proto/plh_proto_encode.h \
-	$(ROOT)/src/encode/include/plh_enc.h \
-	$(ROOT)/src/encode/plh_enc_internal.h \
-	$(ROOT)/src/encode/bitstream/plh_hdr.h
+TOOL_OBJS := \
+	$(B)/obj/src/capture/tools/vout-probe.o \
+	$(B)/obj/src/capture/tools/plh-captest.o \
+	$(B)/obj/src/capture/tools/plh-vout-test.o \
+	$(B)/obj/src/bridge/client/plh_client.o \
+	$(B)/obj/src/bridge/tests/proto-sizes.o \
+	$(B)/obj/src/capture/tools/test_token.o
+
+PE_OBJS := \
+	$(B)/obj-pe/src/capture/tools/plh-captest.o \
+	$(B)/obj-pe/src/bridge/client/plh_client.o \
+	$(B)/obj-pe/src/bridge/tests/proto-sizes.o \
+	$(B)/obj-pe/src/bridge/tests/afunix-probe.o
 
 all: $(B)/plh-bridge $(B)/plh-captest $(B)/plh-captest.exe $(B)/proto-sizes $(B)/proto-sizes.exe $(B)/afunix-probe.exe $(B)/vout-probe $(B)/plh-vout-test dxgi-proxy
 
 dxgi-proxy:
 	$(MAKE) -C $(ROOT)/src/capture/dxgi ROOT=$(ROOT)
 .PHONY: dxgi-proxy
+
+.SECONDARY: $(WLGEN_C) $(WLGEN_H)
 
 $(B)/gen/%-client-protocol.h: %.xml
 	@mkdir -p $(dir $@)
@@ -43,36 +55,53 @@ $(B)/gen/%-protocol.c: %.xml
 	@mkdir -p $(dir $@)
 	wayland-scanner private-code $< $@
 
-$(B)/plh-bridge: $(SRCS) $(WLGEN_C) $(WLGEN_H) $(HDRS)
-	@mkdir -p $(B)
-	$(CC) $(CFLAGS) $(SERVICE_CFLAGS) $(PKG_CFLAGS) -I$(B)/gen -o $@ $(SRCS) $(WLGEN_C) $(PKG_LIBS) $(SERVICE_LIBS)
+$(B)/obj/gen/%.o: $(B)/gen/%.c | $(WLGEN_H)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -fPIE $(PKG_CFLAGS) -I$(B)/gen -MMD -MP -c $< -o $@
 
-$(B)/vout-probe: $(ROOT)/src/capture/tools/vout-probe.c $(B)/gen/zkde-screencast-unstable-v1-client-protocol.h $(B)/gen/zkde-screencast-unstable-v1-protocol.c
-	@mkdir -p $(B)
-	$(CC) $(CFLAGS) $(shell pkg-config --cflags wayland-client libpipewire-0.3) -I$(B)/gen -o $@ $< $(B)/gen/zkde-screencast-unstable-v1-protocol.c $(shell pkg-config --libs wayland-client libpipewire-0.3)
+$(B)/obj/%.o: $(ROOT)/%.c | $(WLGEN_H)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -fPIE $(SERVICE_CFLAGS) $(PKG_CFLAGS) -I$(B)/gen -MMD -MP -c $< -o $@
 
-$(B)/plh-captest: $(ROOT)/src/capture/tools/plh-captest.c $(CLIENT) $(HDRS)
-	@mkdir -p $(B)
-	$(CC) $(CFLAGS) -o $@ $(ROOT)/src/capture/tools/plh-captest.c $(CLIENT) -lpthread
+$(B)/obj-pe/%.o: $(ROOT)/%.c
+	@mkdir -p $(dir $@)
+	$(MINGW) $(PECFLAGS) -MMD -MP -c $< -o $@
 
-$(B)/plh-vout-test: $(ROOT)/src/capture/tools/plh-vout-test.c $(CLIENT) $(HDRS)
+$(B)/plh-bridge: $(BRIDGE_OBJS)
 	@mkdir -p $(B)
-	$(CC) $(CFLAGS) -o $@ $(ROOT)/src/capture/tools/plh-vout-test.c $(CLIENT) -lpthread
+	$(CC) $(CFLAGS) $(HARDEN_LDFLAGS) -o $@ $(BRIDGE_OBJS) $(PKG_LIBS) $(SERVICE_LIBS)
 
-$(B)/plh-captest.exe: $(ROOT)/src/capture/tools/plh-captest.c $(CLIENT) $(HDRS)
+$(B)/vout-probe: $(B)/obj/src/capture/tools/vout-probe.o $(B)/obj/gen/zkde-screencast-unstable-v1-protocol.o
 	@mkdir -p $(B)
-	$(MINGW) $(PECFLAGS) -o $@ $(ROOT)/src/capture/tools/plh-captest.c $(CLIENT) -lws2_32
+	$(CC) $(CFLAGS) $(HARDEN_LDFLAGS) -o $@ $^ $(shell pkg-config --libs wayland-client libpipewire-0.3)
 
-$(B)/proto-sizes: $(ROOT)/src/bridge/tests/proto-sizes.c $(HDRS)
+$(B)/plh-captest: $(B)/obj/src/capture/tools/plh-captest.o $(B)/obj/src/bridge/client/plh_client.o
 	@mkdir -p $(B)
-	$(CC) $(CFLAGS) -o $@ $<
-$(B)/proto-sizes.exe: $(ROOT)/src/bridge/tests/proto-sizes.c $(HDRS)
-	@mkdir -p $(B)
-	$(MINGW) $(PECFLAGS) -o $@ $<
+	$(CC) $(CFLAGS) $(HARDEN_LDFLAGS) -o $@ $^ -lpthread
 
-$(B)/test-token: $(ROOT)/src/capture/tools/test_token.c $(ROOT)/src/capture/portal_token.c $(HDRS)
+$(B)/plh-vout-test: $(B)/obj/src/capture/tools/plh-vout-test.o $(B)/obj/src/bridge/client/plh_client.o
 	@mkdir -p $(B)
-	$(CC) $(CFLAGS) -o $@ $(ROOT)/src/capture/tools/test_token.c $(ROOT)/src/capture/portal_token.c
+	$(CC) $(CFLAGS) $(HARDEN_LDFLAGS) -o $@ $^ -lpthread
+
+$(B)/plh-captest.exe: $(B)/obj-pe/src/capture/tools/plh-captest.o $(B)/obj-pe/src/bridge/client/plh_client.o
+	@mkdir -p $(B)
+	$(MINGW) $(PECFLAGS) -o $@ $^ -lws2_32
+
+$(B)/proto-sizes: $(B)/obj/src/bridge/tests/proto-sizes.o
+	@mkdir -p $(B)
+	$(CC) $(CFLAGS) $(HARDEN_LDFLAGS) -o $@ $^
+
+$(B)/proto-sizes.exe: $(B)/obj-pe/src/bridge/tests/proto-sizes.o
+	@mkdir -p $(B)
+	$(MINGW) $(PECFLAGS) -o $@ $^
+
+$(B)/test-token: $(B)/obj/src/capture/tools/test_token.o $(B)/obj/src/capture/portal_token.o
+	@mkdir -p $(B)
+	$(CC) $(CFLAGS) $(HARDEN_LDFLAGS) -o $@ $^
+
+$(B)/afunix-probe.exe: $(B)/obj-pe/src/bridge/tests/afunix-probe.o
+	@mkdir -p $(B)
+	$(MINGW) $(PECFLAGS) -o $@ $^ -lws2_32
 
 test: all $(B)/test-token
 	$(ROOT)/src/bridge/tests/run-bridge-tests.sh $(B)
@@ -82,6 +111,5 @@ clean:
 
 .PHONY: all test clean
 
-$(B)/afunix-probe.exe: $(ROOT)/src/bridge/tests/afunix-probe.c
-	@mkdir -p $(B)
-	$(MINGW) $(PECFLAGS) -o $@ $< -lws2_32
+DEPS := $(sort $(BRIDGE_OBJS:.o=.d) $(TOOL_OBJS:.o=.d) $(PE_OBJS:.o=.d))
+-include $(DEPS)

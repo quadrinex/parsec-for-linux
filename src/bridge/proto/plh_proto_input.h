@@ -20,6 +20,7 @@ enum plh_msg_type_input {
     PLH_MSG_INPUT_SET_LAYOUT  = 0x0302, /* C->D plh_input_layout_hdr + mon[count]; reply plh_input_layout_reply */
     PLH_MSG_INPUT_RELEASE_ALL = 0x0303, /* C->D (empty) releases keys/buttons held by this client; reply if seq != 0 */
     PLH_MSG_INPUT_GAMEPAD     = 0x0310, /* C->D plh_input_gamepad; no reply if seq == 0 */
+    PLH_MSG_INPUT_GAMEPAD_FF  = 0x0311, /* D->C event plh_input_gamepad_ff (rumble / force feedback) */
 };
 
 enum plh_input_ev_type {
@@ -92,5 +93,15 @@ struct plh_input_gamepad {
     uint32_t reserved;
 };
 PLH_STATIC_ASSERT(sizeof(struct plh_input_gamepad) == 24, "input_gamepad");
+
+/* Gamepad force-feedback / rumble event (Linux uinput EV_FF -> Windows ViGEm XUSB notify). */
+struct plh_input_gamepad_ff {
+    uint32_t index;       /* 0..3 */
+    uint8_t  large_motor; /* 0..255 (strong / low-frequency rumble) */
+    uint8_t  small_motor; /* 0..255 (weak / high-frequency rumble) */
+    uint8_t  led;         /* 0..3 */
+    uint8_t  reserved;
+};
+PLH_STATIC_ASSERT(sizeof(struct plh_input_gamepad_ff) == 8, "input_gamepad_ff");
 
 #endif

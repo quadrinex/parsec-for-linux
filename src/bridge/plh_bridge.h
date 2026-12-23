@@ -110,4 +110,7 @@ void plh_cap_release_frame(struct plh_cap_frame_view *v);
 /* Returns count >= 0 of cached outputs from persistent Wayland watcher, or -1 if unavailable. */
 int  plh_cap_get_outputs_cached(struct plh_cap_output *out, int max);
 
+/* ---- capture -> input cursor visibility hook (for PLH_INPUT_MOUSE_MODE=auto) ---- */
+void plh_input_notify_cursor_visible(int visible);
+
 #endif

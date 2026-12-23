@@ -28,6 +28,8 @@ int main(void)
     S(plh_input_layout_hdr);
     S(plh_input_layout_reply);
     S(plh_input_gamepad);
+    S(plh_input_gamepad_ff); O(plh_input_gamepad_ff, large_motor); O(plh_input_gamepad_ff, small_motor);
+    S(plh_clip_hdr); O(plh_clip_hdr, size); O(plh_clip_hdr, seq);
     S(plh_enc_caps_reply);
     S(plh_enc_open);
     S(plh_enc_open_reply);
