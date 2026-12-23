@@ -37,11 +37,12 @@ int main(int argc, char **argv)
     LONG vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
     LONG vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
     printf("virtual=%ld,%ld %ldx%ld\n", vx, vy, vw, vh);
-    if (!strcmp(argv[1], "abs"))
+    if (!strcmp(argv[1], "abs")) {
+        if (vw <= 0 || vh <= 0) { fprintf(stderr, "invalid virtual screen %ldx%ld\n", vw, vh); return 1; }
         for (int i = 2; i + 1 < argc; i += 2)
             mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                   norm(atol(argv[i]), vx, vw), norm(atol(argv[i + 1]), vy, vh), 0);
-    else if (!strcmp(argv[1], "rel"))
+    } else if (!strcmp(argv[1], "rel"))
         for (int i = 2; i + 1 < argc; i += 2) mouse(MOUSEEVENTF_MOVE, atol(argv[i]), atol(argv[i + 1]), 0);
     else if (!strcmp(argv[1], "wheel") && argc > 2) mouse(MOUSEEVENTF_WHEEL, 0, 0, (DWORD)atol(argv[2]));
     else if (!strcmp(argv[1], "key") && argc > 2) {

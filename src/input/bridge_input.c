@@ -3,21 +3,44 @@
  * plh_input backend (uinput today; libei/RemoteDesktop portal not wired yet).
  * Safety: each client has its own state (held keys/buttons), released when it disconnects. */
 #define _GNU_SOURCE
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include <linux/input-event-codes.h>
 #include "plh_bridge.h"
-#include "proto/plh_proto_input.h"  /* until plh_proto.h includes it */
 #include "plh_input.h"
 
+_Static_assert((int)PLH_IBTN_LEFT   == (int)PLH_BTN_LEFT,   "IBTN_LEFT");
+_Static_assert((int)PLH_IBTN_RIGHT  == (int)PLH_BTN_RIGHT,  "IBTN_RIGHT");
+_Static_assert((int)PLH_IBTN_MIDDLE == (int)PLH_BTN_MIDDLE, "IBTN_MIDDLE");
+_Static_assert((int)PLH_IBTN_X1     == (int)PLH_BTN_X1,     "IBTN_X1");
+_Static_assert((int)PLH_IBTN_X2     == (int)PLH_BTN_X2,     "IBTN_X2");
+
 #define MOD "input"
+#define MAX_OUTS 16
 
 static plh_input *in;
-static struct plh_output outs[16];
+static struct plh_output outs[MAX_OUTS];
 static int nouts;
 static plh_rect desk;
 static int def_tx, def_ty;        /* default translation (primary KWin output) */
+static plh_rect pending_desk;
+static struct plh_output pending_outs[MAX_OUTS];
+static int pending_nouts;
+static int pending_tx, pending_ty;
+static int has_pending_layout;
+static uint64_t last_oob_refresh_ns;
+
+/* Cached KWin priorities per real connector name, learned once at init() and on real-output hotplug. */
+struct prio_entry {
+    char name[32];
+    int  priority;
+};
+static struct prio_entry kwin_prio[MAX_OUTS];
+static int nkwin_prio;
+static unsigned int g_key_ref[KEY_CNT];
+static unsigned int g_btn_ref[PLH_BTN_COUNT];
 /* Mouse mode for motion coming from the hook (which sends ABS + inferred REL):
  * 0 = absolute (desktop, default), 1 = relative (pointer-locked games). PLH_INPUT_MOUSE_MODE=abs|rel.
  * Not implemented: automatic mode based on host cursor visibility (capture cursor metadata). */
@@ -58,35 +81,219 @@ static int nclients;
 static struct icli *clients;
 static int refresh_timer = -1;
 
+static int any_btn_held(void)
+{
+    for (int b = 0; b < PLH_BTN_COUNT; b++)
+        if (g_btn_ref[b] > 0) return 1;
+    return 0;
+}
+
+/* Called after button releases: if uinput completed a deferred resize, sync desk and translations. */
+static void sync_deferred_layout(void)
+{
+    if (!has_pending_layout || !in) return;
+    if (!memcmp(&in->desktop, &pending_desk, sizeof pending_desk)) {
+        if (pending_nouts > 0) {
+            memcpy(outs, pending_outs, (size_t)pending_nouts * sizeof pending_outs[0]);
+            nouts = pending_nouts;
+        }
+        if (pending_tx != def_tx || pending_ty != def_ty) {
+            for (struct icli *c = clients; c; c = c->next)
+                plh_translation_shift(&c->tx, &c->ty, def_tx, def_ty, pending_tx, pending_ty);
+            PLH_INFO(MOD, "default translation %+d,%+d -> %+d,%+d (deferred layout applied)",
+                     def_tx, def_ty, pending_tx, pending_ty);
+            def_tx = pending_tx;
+            def_ty = pending_ty;
+        }
+        desk = in->desktop;
+        has_pending_layout = 0;
+        PLH_INFO(MOD, "deferred uinput resize completed in %ld us; desktop %d,%d %dx%d",
+                 plh_uinput_last_resize_us(in), desk.x, desk.y, desk.w, desk.h);
+    } else if (!any_btn_held()) {
+        has_pending_layout = 0;
+    }
+}
+
+static void copy_name32(char dst[32], const char *src)
+{
+    size_t len = strnlen(src, 31);
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
+static void save_real_priorities(const struct plh_output *o, int n)
+{
+    nkwin_prio = 0;
+    for (int i = 0; i < n && nkwin_prio < MAX_OUTS; i++) {
+        if (plh_output_is_virtual(o[i].name)) continue;
+        copy_name32(kwin_prio[nkwin_prio].name, o[i].name);
+        kwin_prio[nkwin_prio].priority = o[i].priority;
+        nkwin_prio++;
+    }
+}
+
+static int lookup_priority(const struct prio_entry *tab, int ntab, const char *name, int *prio_out)
+{
+    for (int i = 0; i < ntab; i++) {
+        if (!strcmp(tab[i].name, name)) {
+            *prio_out = tab[i].priority;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int real_outputs_match_prio_cache(const struct plh_output *o, int n)
+{
+    for (int i = 0; i < n; i++) {
+        if (plh_output_is_virtual(o[i].name)) continue;
+        int dummy;
+        if (!lookup_priority(kwin_prio, nkwin_prio, o[i].name, &dummy))
+            return 0;
+    }
+    for (int j = 0; j < nkwin_prio; j++) {
+        int found = 0;
+        for (int i = 0; i < n; i++) {
+            if (!plh_output_is_virtual(o[i].name) && !strcmp(o[i].name, kwin_prio[j].name)) {
+                found = 1;
+                break;
+            }
+        }
+        if (!found) return 0;
+    }
+    return 1;
+}
+
+static int outputs_equal(const struct plh_output *a, int na, const struct plh_output *b, int nb)
+{
+    if (na != nb) return 0;
+    for (int i = 0; i < na; i++) {
+        if (a[i].x != b[i].x || a[i].y != b[i].y ||
+            a[i].w != b[i].w || a[i].h != b[i].h ||
+            a[i].priority != b[i].priority ||
+            strcmp(a[i].name, b[i].name) != 0)
+            return 0;
+    }
+    return 1;
+}
+
+static int convert_cap_outputs(const struct plh_cap_output *co, int nc,
+                               struct plh_output *o, int max)
+{
+    int n = 0;
+    for (int i = 0; i < nc && n < max; i++) {
+        if (co[i].width == 0 || co[i].height == 0 ||
+            co[i].width > (uint32_t)INT_MAX || co[i].height > (uint32_t)INT_MAX)
+            continue;
+        memset(&o[n], 0, sizeof o[n]);
+        copy_name32(o[n].name, co[i].name);
+        o[n].x = co[i].x;
+        o[n].y = co[i].y;
+        o[n].w = (int)co[i].width;
+        o[n].h = (int)co[i].height;
+        int virt = (co[i].flags & PLH_CAP_OUTPUT_VIRTUAL) != 0 || plh_output_is_virtual(o[n].name);
+        o[n].priority = virt ? 0 : ((co[i].flags & PLH_CAP_OUTPUT_PRIMARY) ? 1 : 2);
+        n++;
+    }
+    return n;
+}
+
+/* Non-blocking output detection backed by capture's persistent Wayland watcher.
+ * In steady state (and when Virtual-plh-virtual appears/disappears), returns in <1 us with
+ * zero subprocesses while preserving exact KWin priorities learned at init() or on real-output
+ * hotplug. Falls back to plh_detect_outputs() only when the Wayland cache is unavailable (<0). */
+static int detect_outputs_nonblocking(struct plh_output *o, int max)
+{
+    if (!o || max <= 0) return 0;
+    if (max > MAX_OUTS) max = MAX_OUTS;
+
+    struct plh_cap_output co[MAX_OUTS];
+    int nc = plh_cap_get_outputs_cached(co, max);
+    if (nc < 0) {
+        const char *src;
+        int n = plh_detect_outputs(o, max, &src);
+        if (n > 0) save_real_priorities(o, n);
+        return n;
+    }
+    if (nc == 0) return 0;
+
+    int n = convert_cap_outputs(co, nc, o, max);
+    if (n == 0) return 0;
+
+    if (!real_outputs_match_prio_cache(o, n)) {
+        struct plh_output ko[MAX_OUTS];
+        const char *src;
+        int kn = plh_detect_outputs(ko, MAX_OUTS, &src);
+        if (kn > 0) save_real_priorities(ko, kn);
+        else nkwin_prio = 0;
+        for (int i = 0; i < n; i++) {
+            if (plh_output_is_virtual(o[i].name)) continue;
+            int prio;
+            if (lookup_priority(kwin_prio, nkwin_prio, o[i].name, &prio))
+                o[i].priority = prio;
+        }
+        save_real_priorities(o, n);
+        return n;
+    }
+
+    for (int i = 0; i < n; i++) {
+        if (plh_output_is_virtual(o[i].name)) continue;
+        int prio;
+        if (lookup_priority(kwin_prio, nkwin_prio, o[i].name, &prio))
+            o[i].priority = prio;
+    }
+    return n;
+}
+
 /* Re-read the KWin layout: desktop rect (virtual output included), default translation, uinput
  * range. Called at start, on SET_LAYOUT, periodically while clients exist, and before rejecting
- * a point outside the cached desktop. Returns 1 if the desktop rect changed. */
+ * a point outside the cached desktop. Returns 1 if active desk or translations changed. */
 static int refresh_layout(void)
 {
-    struct plh_output o[16];
-    const char *src;
-    int n = plh_detect_outputs(o, 16, &src);
+    struct plh_output o[MAX_OUTS];
+    int n = detect_outputs_nonblocking(o, MAX_OUTS);
     if (n <= 0) return 0;     /* keep the last known layout */
+    if (!has_pending_layout && outputs_equal(o, n, outs, nouts))
+        return 0;
     plh_rect d; int tx, ty;
     if (plh_layout_snapshot(o, n, &d, &tx, &ty)) return 0;
-    memcpy(outs, o, sizeof o); nouts = n;
-    if (tx != def_tx || ty != def_ty) {
+    int desk_changed = memcmp(&d, &desk, sizeof d) != 0;
+    if (desk_changed && in) {
+        int r = plh_uinput_resize(in, &d);
+        if (r == 1) {
+            pending_desk = d; pending_tx = tx; pending_ty = ty;
+            memcpy(pending_outs, o, (size_t)n * sizeof o[0]);
+            pending_nouts = n;
+            has_pending_layout = 1;
+            PLH_INFO(MOD, "uinput resize deferred (button down)");
+            return 0;
+        }
+        if (r < 0) {
+            PLH_ERR(MOD, "uinput resize failed: %d", r);
+            return 0;
+        }
+        PLH_INFO(MOD, "desktop %d,%d %dx%d -> %d,%d %dx%d", desk.x, desk.y, desk.w, desk.h, d.x, d.y, d.w, d.h);
+        PLH_INFO(MOD, "uinput absolute device recreated in %ld us", plh_uinput_last_resize_us(in));
+        desk = d;
+        has_pending_layout = 0;
+    } else if (desk_changed) {
+        desk = d;
+        has_pending_layout = 0;
+    } else if (has_pending_layout && in) {
+        plh_uinput_resize(in, &d);
+        has_pending_layout = 0;
+    }
+    memcpy(outs, o, (size_t)n * sizeof o[0]);
+    nouts = n;
+    int tx_changed = (tx != def_tx || ty != def_ty);
+    if (tx_changed) {
         /* KWin moved the primary output: every client's Windows primary stays on the same output,
          * so its translation moves by the same delta. */
         for (struct icli *c = clients; c; c = c->next) plh_translation_shift(&c->tx, &c->ty, def_tx, def_ty, tx, ty);
         PLH_INFO(MOD, "default translation %+d,%+d -> %+d,%+d (client translations shifted)", def_tx, def_ty, tx, ty);
+        def_tx = tx; def_ty = ty;
     }
-    def_tx = tx; def_ty = ty;
-    if (!memcmp(&d, &desk, sizeof d)) return 0;
-    PLH_INFO(MOD, "desktop %d,%d %dx%d -> %d,%d %dx%d", desk.x, desk.y, desk.w, desk.h, d.x, d.y, d.w, d.h);
-    desk = d;
-    if (in) {
-        int r = plh_uinput_resize(in, &d);
-        if (r == 1) PLH_INFO(MOD, "uinput resize deferred (button down)");
-        else if (r < 0) PLH_ERR(MOD, "uinput resize failed: %d", r);
-        else PLH_INFO(MOD, "uinput absolute device recreated in %ld us", plh_uinput_last_resize_us(in));
-    }
-    return 1;
+    return desk_changed || tx_changed;
 }
 
 static void refresh_tick(void *data) { (void)data; if (nclients > 0) refresh_layout(); }
@@ -106,14 +313,35 @@ static struct icli *cli_state(struct plh_client *c)
     return s;
 }
 
-static void release_all(struct icli *s)
+static void release_all(struct icli *s, int force)
 {
-    for (int k = 0; k < KEY_CNT; k++)
-        if (s->keys[k / 8] & (1u << (k % 8))) plh_input_key_evdev(in, k, 0);
-    for (int b = 0; b < PLH_BTN_COUNT; b++)
-        if (s->btns & (1u << b)) plh_input_button(in, (enum plh_button)b, 0);
-    memset(s->keys, 0, sizeof s->keys);
-    s->btns = 0;
+    for (int k = 0; k < KEY_CNT; k++) {
+        if (!(s->keys[k / 8] & (1u << (k % 8)))) continue;
+        if (g_key_ref[k] > 1) {
+            s->keys[k / 8] &= (unsigned char)~(1u << (k % 8));
+            g_key_ref[k]--;
+        } else {
+            int r = plh_input_key_evdev(in, k, 0);
+            if (r == 0 || force) {
+                s->keys[k / 8] &= (unsigned char)~(1u << (k % 8));
+                if (g_key_ref[k] > 0) g_key_ref[k]--;
+            }
+        }
+    }
+    for (int b = 0; b < PLH_BTN_COUNT; b++) {
+        if (!(s->btns & (1u << b))) continue;
+        if (g_btn_ref[b] > 1) {
+            s->btns &= (unsigned char)~(1u << b);
+            g_btn_ref[b]--;
+        } else {
+            int r = plh_input_button(in, (enum plh_button)b, 0);
+            if (r == 0 || force) {
+                s->btns &= (unsigned char)~(1u << b);
+                if (g_btn_ref[b] > 0) g_btn_ref[b]--;
+            }
+        }
+    }
+    sync_deferred_layout();
 }
 
 static void drop_pads(struct icli *s)
@@ -125,16 +353,40 @@ static int apply(struct icli *s, const struct plh_input_ev *e)
 {
     switch (e->type) {
     case PLH_IEV_KEY: {
+        /* Filter Windows synthetic AltGr LCtrl (VK_LCONTROL/VK_CONTROL with scanCode 0x21D). */
+        if ((e->a == 0xA2 || e->a == 0x11) && e->code == 0x21D)
+            return 1;
         int code = 0;
-        if (e->code) code = plh_scancode_to_evdev(e->code, e->flags & PLH_IEV_F_EXTENDED);
-        if (!code && e->a) code = plh_vk_to_evdev((unsigned)e->a, e->flags & PLH_IEV_F_EXTENDED);
+        /* VK_PAUSE sends scanCode 0x45 (same as NumLock): check VK_PAUSE before scancode lookup. */
+        if (e->a == 0x13) {
+            code = KEY_PAUSE;
+        } else {
+            if (e->code) code = plh_scancode_to_evdev(e->code, e->flags & PLH_IEV_F_EXTENDED);
+            if (!code && e->a) code = plh_vk_to_evdev((unsigned)e->a, e->flags & PLH_IEV_F_EXTENDED);
+        }
         if (!code || code >= KEY_CNT) return -1;
         int down = e->b != 0;
         int held = (s->keys[code / 8] >> (code % 8)) & 1;
-        if (!down && !held) return 0;   /* orphan release: ignore (no side effect) */
-        if (down) s->keys[code / 8] |= (unsigned char)(1u << (code % 8));
-        else s->keys[code / 8] &= (unsigned char)~(1u << (code % 8));
-        return plh_input_key_evdev(in, code, down);
+        if (!down) {
+            if (!held) return 0;   /* orphan release: ignore (no side effect) */
+            if (g_key_ref[code] > 1) {
+                s->keys[code / 8] &= (unsigned char)~(1u << (code % 8));
+                g_key_ref[code]--;
+                return 0;
+            }
+            int r = plh_input_key_evdev(in, code, 0);
+            if (r == 0) {
+                s->keys[code / 8] &= (unsigned char)~(1u << (code % 8));
+                if (g_key_ref[code] > 0) g_key_ref[code]--;
+            }
+            return r;
+        }
+        int r = plh_input_key_evdev(in, code, 1);
+        if (r == 0 && !held) {
+            s->keys[code / 8] |= (unsigned char)(1u << (code % 8));
+            g_key_ref[code]++;
+        }
+        return r;
     }
     case PLH_IEV_MOVE_REL:
         if ((e->flags & PLH_IEV_F_INFERRED) && !mouse_rel_mode) return 1;   /* dropped (absolute mode) */
@@ -142,19 +394,55 @@ static int apply(struct icli *s, const struct plh_input_ev *e)
     case PLH_IEV_MOVE_ABS:
         if (mouse_rel_mode) return 1;                                       /* dropped (relative mode) */
         {   /* outside the desktop = invalid message: rejected (never clamped to an edge, see the 0,31 incident) */
-            int x = e->a + s->tx, y = e->b + s->ty;
-            redir_map(e->a, e->b, &x, &y);   /* before the in-desktop check */
-            if (x < desk.x || y < desk.y || x >= desk.x + desk.w || y >= desk.y + desk.h)
-                refresh_layout();   /* cached desktop may be stale (screen added/removed); re-checked below */
-            if (x < desk.x || y < desk.y || x >= desk.x + desk.w || y >= desk.y + desk.h) return -1;
-            return plh_input_move_abs(in, x, y);
+            int64_t x64 = (int64_t)e->a + (int64_t)s->tx;
+            int64_t y64 = (int64_t)e->b + (int64_t)s->ty;
+            int rx, ry;
+            if (redir_map(e->a, e->b, &rx, &ry)) { x64 = rx; y64 = ry; }
+            int64_t dx1 = (int64_t)desk.x + (int64_t)desk.w;
+            int64_t dy1 = (int64_t)desk.y + (int64_t)desk.h;
+            if (x64 < desk.x || y64 < desk.y || x64 >= dx1 || y64 >= dy1) {
+                uint64_t now = plh_now_ns();
+                if (last_oob_refresh_ns == 0 || now - last_oob_refresh_ns >= 1000000000ull) {
+                    last_oob_refresh_ns = now;
+                    if (refresh_layout()) {
+                        x64 = (int64_t)e->a + (int64_t)s->tx;
+                        y64 = (int64_t)e->b + (int64_t)s->ty;
+                        if (redir_map(e->a, e->b, &rx, &ry)) { x64 = rx; y64 = ry; }
+                        dx1 = (int64_t)desk.x + (int64_t)desk.w;
+                        dy1 = (int64_t)desk.y + (int64_t)desk.h;
+                    }
+                }
+            }
+            if (x64 < desk.x || y64 < desk.y || x64 >= dx1 || y64 >= dy1) return -1;
+            return plh_input_move_abs(in, (int)x64, (int)y64);
         }
-    case PLH_IEV_BUTTON:
+    case PLH_IEV_BUTTON: {
         if (e->code >= PLH_BTN_COUNT) return -1;
-        if (e->b) s->btns |= (unsigned char)(1u << e->code);
-        else if (!(s->btns & (1u << e->code))) return 0;
-        else s->btns &= (unsigned char)~(1u << e->code);
-        return plh_input_button(in, (enum plh_button)e->code, e->b != 0);
+        int b = e->code;
+        int down = e->b != 0;
+        int held = (s->btns >> b) & 1;
+        if (!down) {
+            if (!held) return 0;
+            if (g_btn_ref[b] > 1) {
+                s->btns &= (unsigned char)~(1u << b);
+                g_btn_ref[b]--;
+                return 0;
+            }
+            int r = plh_input_button(in, (enum plh_button)b, 0);
+            if (r == 0) {
+                s->btns &= (unsigned char)~(1u << b);
+                if (g_btn_ref[b] > 0) g_btn_ref[b]--;
+                sync_deferred_layout();
+            }
+            return r;
+        }
+        int r = plh_input_button(in, (enum plh_button)b, 1);
+        if (r == 0 && !held) {
+            s->btns |= (unsigned char)(1u << b);
+            g_btn_ref[b]++;
+        }
+        return r;
+    }
     case PLH_IEV_WHEEL:
         return plh_input_wheel(in, e->a, e->b);
     }
@@ -165,7 +453,8 @@ static void handle(struct plh_client *c, const struct plh_msg_hdr *h, const void
 {
     if (h->type == PLH_MSG_INPUT_REDIRECT) {   /* sent by the DXGI proxy, not an injector */
         uint32_t k = plh_client_kind(c);
-        if (k != PLH_CLIENT_DXGI && k != PLH_CLIENT_INPUT && k != PLH_CLIENT_TEST && k != PLH_CLIENT_TOOL) {
+        if (k != PLH_CLIENT_DXGI &&
+            !((k == PLH_CLIENT_TOOL || k == PLH_CLIENT_TEST) && plh_client_is_native(c))) {
             if (h->seq) plh_reply_error(c, h, PLH_E_PERM, "client not allowed to redirect");
             return;
         }
@@ -176,16 +465,34 @@ static void handle(struct plh_client *c, const struct plh_msg_hdr *h, const void
             return;
         }
         const struct plh_redirect *pr = (const void *)(rh + 1);
-        redir_drop_owner(c);                              /* the new table replaces the owner's old one */
-        int added = 0;
-        for (uint32_t i = 0; i < rh->count && ngredir < (int)(sizeof gredir / sizeof *gredir); i++) {
-            struct plh_redir e = {
-                { pr[i].from.left, pr[i].from.top, pr[i].from.right - pr[i].from.left, pr[i].from.bottom - pr[i].from.top },
-                { pr[i].to.left, pr[i].to.top, pr[i].to.right - pr[i].to.left, pr[i].to.bottom - pr[i].to.top } };
-            if (e.from.w <= 0 || e.from.h <= 0 || e.to.w <= 0 || e.to.h <= 0) continue;   /* degenerate: ignored */
-            gredir[ngredir].e = e; gredir[ngredir].owner = c; ngredir++; added++;
+        struct plh_redir parsed[MAX_REDIR];
+        int valid = 0;
+        for (uint32_t i = 0; i < rh->count; i++) {
+            int64_t fw = (int64_t)pr[i].from.right - (int64_t)pr[i].from.left;
+            int64_t fh = (int64_t)pr[i].from.bottom - (int64_t)pr[i].from.top;
+            int64_t tw = (int64_t)pr[i].to.right - (int64_t)pr[i].to.left;
+            int64_t th = (int64_t)pr[i].to.bottom - (int64_t)pr[i].to.top;
+            if (fw <= 0 || fh <= 0 || tw <= 0 || th <= 0 ||
+                fw > INT_MAX || fh > INT_MAX || tw > INT_MAX || th > INT_MAX)
+                continue;   /* degenerate: ignored */
+            parsed[valid++] = (struct plh_redir){
+                { pr[i].from.left, pr[i].from.top, (int)fw, (int)fh },
+                { pr[i].to.left,   pr[i].to.top,   (int)tw, (int)th }
+            };
         }
-        PLH_INFO(MOD, "client %u: %d redirect entries", plh_client_id(c), added);
+        int other = 0;
+        for (int i = 0; i < ngredir; i++) if (gredir[i].owner != c) other++;
+        if (other + valid > (int)(sizeof gredir / sizeof *gredir)) {
+            if (h->seq) plh_reply_error(c, h, PLH_E_NOMEM, "redirect table full");
+            return;
+        }
+        redir_drop_owner(c);                              /* the new table replaces the owner's old one */
+        for (int i = 0; i < valid; i++) {
+            gredir[ngredir].e = parsed[i];
+            gredir[ngredir].owner = c;
+            ngredir++;
+        }
+        PLH_INFO(MOD, "client %u: %d redirect entries", plh_client_id(c), valid);
         if (h->seq) plh_reply(c, h, NULL, 0);
         return;
     }
@@ -237,6 +544,7 @@ static void handle(struct plh_client *c, const struct plh_msg_hdr *h, const void
             PLH_INFO(MOD, "client %u: Windows->KWin translation %+d,%+d", plh_client_id(c), r.tx, r.ty);
         } else {
             r.status = PLH_E_NOENT;
+            s->tx = def_tx; s->ty = def_ty;
             PLH_WARN(MOD, "client %u: Windows layout incompatible with KWin, default translation %+d,%+d",
                      plh_client_id(c), def_tx, def_ty);
         }
@@ -254,13 +562,18 @@ static void handle(struct plh_client *c, const struct plh_msg_hdr *h, const void
                 if (!s->pads[g->index]) { PLH_ERR(MOD, "gamepad %u: %s", g->index, err); if (h->seq) plh_reply_error(c, h, PLH_E_IO, "gamepad"); return; }
                 PLH_INFO(MOD, "client %u: virtual gamepad %u plugged", plh_client_id(c), g->index);
             }
-            plh_pad_update(s->pads[g->index], g->buttons, g->left_trigger, g->right_trigger, g->lx, g->ly, g->rx, g->ry);
+            int pr = plh_pad_update(s->pads[g->index], g->buttons, g->left_trigger, g->right_trigger, g->lx, g->ly, g->rx, g->ry);
+            if (pr < 0) {
+                PLH_ERR(MOD, "gamepad %u update failed: %d", g->index, pr);
+                if (h->seq) plh_reply_error(c, h, PLH_E_IO, "gamepad update");
+                return;
+            }
         }
         if (h->seq) { struct plh_input_status st = { PLH_OK, 1 }; plh_reply(c, h, &st, sizeof st); }
         return;
     }
     case PLH_MSG_INPUT_RELEASE_ALL: {
-        release_all(s);
+        release_all(s, 0);
         struct plh_input_status st = { PLH_OK, 0 };
         if (h->seq) plh_reply(c, h, &st, sizeof st);
         return;
@@ -274,7 +587,7 @@ static void client_gone(struct plh_client *c)
     redir_drop_owner(c);
     struct icli *s = plh_client_get_data(c, PLH_SVC_INPUT);
     if (!s) return;
-    release_all(s);
+    release_all(s, 1);
     drop_pads(s);
     for (struct icli **pp = &clients; *pp; pp = &(*pp)->next)
         if (*pp == s) { *pp = s->next; break; }
@@ -291,8 +604,21 @@ static int init(void)
     if (!be || strcmp(be, "uinput")) { PLH_INFO(MOD, "disabled (set PLH_INPUT_BACKEND=uinput to enable)"); return -1; }
     const char *mm = getenv("PLH_INPUT_MOUSE_MODE");
     mouse_rel_mode = mm && !strcmp(mm, "rel");
-    const char *osrc;
-    nouts = plh_detect_outputs(outs, 16, &osrc);
+    const char *osrc = "none";
+    nouts = plh_detect_outputs(outs, MAX_OUTS, &osrc);
+    if (nouts > 0) {
+        save_real_priorities(outs, nouts);
+    } else {
+        struct plh_cap_output co[MAX_OUTS];
+        int nc = plh_cap_get_outputs_cached(co, MAX_OUTS);
+        if (nc > 0) {
+            nouts = convert_cap_outputs(co, nc, outs, MAX_OUTS);
+            if (nouts > 0) {
+                save_real_priorities(outs, nouts);
+                osrc = "wayland-cache";
+            }
+        }
+    }
     PLH_INFO(MOD, "screen layout read via %s", osrc);
     if (nouts > 0) {
         plh_layout_snapshot(outs, nouts, &desk, &def_tx, &def_ty);
@@ -305,7 +631,9 @@ static int init(void)
     if (!in) { PLH_ERR(MOD, "uinput: %s", err); return -1; }
     char k[16], r[16], a[16];
     if (plh_uinput_evnodes(in, k, r, a) == 0) {
-        if (plh_kwin_set_flat_accel(r, 3000, err, sizeof err))
+        const char *de = getenv("XDG_CURRENT_DESKTOP");
+        int is_kwin = (de && strstr(de, "KDE")) || !strcmp(osrc, "kwin");
+        if (is_kwin && plh_kwin_set_flat_accel(r, 3000, err, sizeof err))
             PLH_WARN(MOD, "flat acceleration not set: %s", err);
         PLH_INFO(MOD, "uinput: keyboard %s, mouse %s, absolute %s; desktop %d,%d %dx%d; Windows->KWin %+d,%+d; mouse %s",
                  k, r, a, desk.x, desk.y, desk.w, desk.h, def_tx, def_ty, mouse_rel_mode ? "relative" : "absolute");
@@ -320,6 +648,13 @@ static void fini(void)
     refresh_timer = -1;
     plh_input_close(in);
     in = NULL;
+    memset(g_key_ref, 0, sizeof g_key_ref);
+    memset(g_btn_ref, 0, sizeof g_btn_ref);
+    has_pending_layout = 0;
+    last_oob_refresh_ns = 0;
+    nkwin_prio = 0;
+    nouts = 0;
+    memset(outs, 0, sizeof outs);
 }
 
 static const struct plh_service input_service = {

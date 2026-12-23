@@ -24,6 +24,7 @@ static int ioctl_sync(HANDLE h, DWORD code, void *in, DWORD inl, const char *wha
 {
     OVERLAPPED ov; DWORD n = 0;
     memset(&ov, 0, sizeof ov); ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ov.hEvent) { printf("%s: FAILED (%lu)\n", what, GetLastError()); fflush(stdout); return 0; }
     BOOL ok = DeviceIoControl(h, code, in, inl, NULL, 0, &n, &ov);
     if (!ok && GetLastError() == ERROR_IO_PENDING) ok = GetOverlappedResult(h, &ov, &n, TRUE);
     DWORD err = ok ? 0 : GetLastError();
@@ -35,30 +36,44 @@ static int ioctl_sync(HANDLE h, DWORD code, void *in, DWORD inl, const char *wha
 int main(int argc, char **argv)
 {
     int hold_ms = argc > 1 ? atoi(argv[1]) : 300;   /* time each report is held */
-    HDEVINFO di = SetupDiGetClassDevsW(&BUS, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    int rc = 1;
+    HDEVINFO di = INVALID_HANDLE_VALUE;
+    SP_DEVICE_INTERFACE_DETAIL_DATA_W *det = NULL;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    OVERLAPPED nov;
+    memset(&nov, 0, sizeof nov);
+    int nov_pending = 0;
+    DWORD nn = 0;
+
+    di = SetupDiGetClassDevsW(&BUS, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (di == INVALID_HANDLE_VALUE) { printf("enumerate: SetupDiGetClassDevsW failed (%lu)\n", GetLastError()); goto out; }
     SP_DEVICE_INTERFACE_DATA d; memset(&d, 0, sizeof d); d.cbSize = sizeof d;
-    if (!SetupDiEnumDeviceInterfaces(di, NULL, &BUS, 0, &d)) { printf("enumerate: no bus interface (%lu)\n", GetLastError()); return 1; }
+    if (!SetupDiEnumDeviceInterfaces(di, NULL, &BUS, 0, &d)) { printf("enumerate: no bus interface (%lu)\n", GetLastError()); goto out; }
     DWORD need = 0; SetupDiGetDeviceInterfaceDetailW(di, &d, NULL, 0, &need, NULL);
-    SP_DEVICE_INTERFACE_DETAIL_DATA_W *det = calloc(1, need); det->cbSize = sizeof *det;
-    if (!SetupDiGetDeviceInterfaceDetailW(di, &d, det, need, NULL, NULL)) { printf("detail: %lu\n", GetLastError()); return 1; }
-    HANDLE h = CreateFileW(det->DevicePath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, NULL);
-    if (h == INVALID_HANDLE_VALUE) { printf("open: FAILED (%lu)\n", GetLastError()); return 1; }
+    if (need < sizeof *det) { printf("detail: invalid size (%lu, err=%lu)\n", need, GetLastError()); goto out; }
+    det = calloc(1, need);
+    if (!det) { printf("detail: out of memory\n"); goto out; }
+    det->cbSize = sizeof *det;
+    if (!SetupDiGetDeviceInterfaceDetailW(di, &d, det, need, NULL, NULL)) { printf("detail: %lu\n", GetLastError()); goto out; }
+    h = CreateFileW(det->DevicePath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, NULL);
+    if (h == INVALID_HANDLE_VALUE) { printf("open: FAILED (%lu)\n", GetLastError()); goto out; }
     printf("open: ok\n");
 
     DWORD ver[2] = { 8, 1 };
-    if (!ioctl_sync(h, IOCTL_VERSION, ver, sizeof ver, "check version")) return 1;
+    if (!ioctl_sync(h, IOCTL_VERSION, ver, sizeof ver, "check version")) goto out;
     DWORD plug[4] = { 16, 1, 0, (0x045e) | (0x028eu << 16) };   /* Size, Serial, X360 wired, VID/PID */
-    if (!ioctl_sync(h, IOCTL_PLUGIN, plug, sizeof plug, "plug in")) return 1;
+    if (!ioctl_sync(h, IOCTL_PLUGIN, plug, sizeof plug, "plug in")) goto out;
     DWORD rdy[2] = { 8, 1 };
     ioctl_sync(h, IOCTL_READY, rdy, sizeof rdy, "wait ready");
     Sleep(1500);   /* let readers (udev ACL, evdev consumers) attach to the new device */
 
     /* notification request: must stay pending (no rumble), like ViGEmClient's notification thread */
     struct { DWORD size, serial; BYTE big, small, led; BYTE pad; } nin = { 12, 1, 0, 0, 0, 0 }, nout;
-    OVERLAPPED nov; memset(&nov, 0, sizeof nov); nov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-    DWORD nn = 0;
+    nov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!nov.hEvent) { printf("notification: CreateEvent failed (%lu)\n", GetLastError()); goto out; }
     BOOL nok = DeviceIoControl(h, IOCTL_NOTIFY, &nin, sizeof nin, &nout, sizeof nout, &nn, &nov);
-    printf("notification: %s\n", (!nok && GetLastError() == ERROR_IO_PENDING) ? "pending" : "NOT PENDING"); fflush(stdout);
+    nov_pending = (!nok && GetLastError() == ERROR_IO_PENDING);
+    printf("notification: %s\n", nov_pending ? "pending" : "NOT PENDING"); fflush(stdout);
 
     struct report steps[] = {
         { 0x1000 | 0x0001, 255, 0, 32767, -32768, 0, 0 },      /* A + DPAD_UP, LT full, LX max, LY min */
@@ -69,14 +84,26 @@ int main(int argc, char **argv)
     for (unsigned i = 0; i < sizeof steps / sizeof steps[0]; i++) {
         struct { DWORD size, serial; struct report r; } sub = { 20, 1, steps[i] };
         char w[32]; snprintf(w, sizeof w, "report %u", i);
-        if (!ioctl_sync(h, IOCTL_SUBMIT, &sub, sizeof sub, w)) return 1;
+        if (!ioctl_sync(h, IOCTL_SUBMIT, &sub, sizeof sub, w)) goto out;
         Sleep((DWORD)hold_ms);
     }
-    if (argc > 2 && !strcmp(argv[2], "leave")) { printf("leaving without unplug\n"); fflush(stdout); return 0; }   /* process exit closes the handle */
+    if (argc > 2 && !strcmp(argv[2], "leave")) {
+        printf("leaving without unplug\n"); fflush(stdout);
+        rc = 0;
+        goto out;   /* closing h triggers cleanup without IOCTL_UNPLUG */
+    }
     DWORD unp[2] = { 8, 1 };
     ioctl_sync(h, IOCTL_UNPLUG, unp, sizeof unp, "unplug");
-    CancelIoEx(h, &nov);
-    CloseHandle(h);
     printf("done\n");
-    return 0;
+    rc = 0;
+out:
+    if (nov_pending && h != INVALID_HANDLE_VALUE) {
+        CancelIoEx(h, &nov);
+        GetOverlappedResult(h, &nov, &nn, TRUE);
+    }
+    if (nov.hEvent) CloseHandle(nov.hEvent);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    free(det);
+    if (di != INVALID_HANDLE_VALUE) SetupDiDestroyDeviceInfoList(di);
+    return rc;
 }

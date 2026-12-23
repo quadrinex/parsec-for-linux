@@ -29,12 +29,14 @@ int plh_input_move_rel(plh_input *in, int dx, int dy)
 
 int plh_input_move_abs(plh_input *in, int x, int y)
 {
-    if (!in) return -EINVAL;
+    if (!in || in->desktop.w <= 0 || in->desktop.h <= 0) return -EINVAL;
     const plh_rect *d = &in->desktop;
+    int64_t max_x = (int64_t)d->x + (int64_t)d->w - 1;
+    int64_t max_y = (int64_t)d->y + (int64_t)d->h - 1;
     if (x < d->x) x = d->x;
     if (y < d->y) y = d->y;
-    if (x > d->x + d->w - 1) x = d->x + d->w - 1;
-    if (y > d->y + d->h - 1) y = d->y + d->h - 1;
+    if ((int64_t)x > max_x) x = (int)max_x;
+    if ((int64_t)y > max_y) y = (int)max_y;
     return in->ops->move_abs(in, x, y);
 }
 
@@ -56,9 +58,14 @@ void plh_input_close(plh_input *in)
     if (in) in->ops->close(in);
 }
 
-/* Same arithmetic as wineserver (queue.c) : x = left + ((nx * width) >> 16). */
+/* Same arithmetic as wineserver (queue.c): x = left + ((nx * width) >> 16), avoiding signed shift of negatives. */
 void plh_norm65535_to_px(const plh_rect *r, int nx, int ny, int *px, int *py)
 {
-    *px = r->x + (int)(((long long)nx * r->w) >> 16);
-    *py = r->y + (int)(((long long)ny * r->h) >> 16);
+    if (!r || !px || !py) return;
+    if (nx < 0) nx = 0;
+    if (ny < 0) ny = 0;
+    uint64_t w = r->w > 0 ? (uint64_t)r->w : 0;
+    uint64_t h = r->h > 0 ? (uint64_t)r->h : 0;
+    *px = r->x + (int)(((uint64_t)(unsigned)nx * w) >> 16);
+    *py = r->y + (int)(((uint64_t)(unsigned)ny * h) >> 16);
 }

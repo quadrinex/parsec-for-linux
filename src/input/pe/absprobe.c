@@ -43,12 +43,17 @@ int main(int argc, char **argv)
     vx = GetSystemMetrics(SM_XVIRTUALSCREEN); vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
     vw = GetSystemMetrics(SM_CXVIRTUALSCREEN); vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
     printf("virtual=%ld,%ld %ldx%ld\n", vx, vy, vw, vh);
+    if (vw <= 0 || vh <= 0) { printf("invalid virtual screen %ldx%ld\n", vw, vh); return 1; }
     hh = SetWindowsHookExW(WH_MOUSE_LL, ll, GetModuleHandleW(NULL), 0);
     if (!hh) { printf("hook failed %lu\n", GetLastError()); return 1; }
     SetTimer(NULL, 1, 4000 + 200 * argc, NULL);
-    CreateThread(NULL, 0, sender, NULL, 0, NULL);
+    HANDLE th = CreateThread(NULL, 0, sender, NULL, 0, NULL);
+    if (!th) { printf("CreateThread failed %lu\n", GetLastError()); UnhookWindowsHookEx(hh); return 1; }
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) { if (msg.message == WM_TIMER) break; DispatchMessageW(&msg); }
+    UnhookWindowsHookEx(hh);
+    WaitForSingleObject(th, 5000);
+    CloseHandle(th);
     printf("seen=%ld\n", seen);
     return 0;
 }

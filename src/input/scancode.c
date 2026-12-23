@@ -46,7 +46,8 @@ static const unsigned short sc_e0[0x80] = {
     [0x10] = KEY_PREVIOUSSONG, [0x19] = KEY_NEXTSONG, [0x1c] = KEY_KPENTER,
     [0x1d] = KEY_RIGHTCTRL, [0x20] = KEY_MUTE, [0x21] = KEY_CALC, [0x22] = KEY_PLAYPAUSE,
     [0x24] = KEY_STOPCD, [0x2e] = KEY_VOLUMEDOWN, [0x30] = KEY_VOLUMEUP,
-    [0x32] = KEY_HOMEPAGE, [0x35] = KEY_KPSLASH, [0x37] = KEY_SYSRQ /* PrintScreen */,
+    [0x32] = KEY_HOMEPAGE, [0x35] = KEY_KPSLASH, [0x36] = KEY_RIGHTSHIFT,
+    [0x37] = KEY_SYSRQ /* PrintScreen */,
     [0x38] = KEY_RIGHTALT, [0x45] = KEY_NUMLOCK /* SendInput sometimes puts E0 on NumLock */,
     [0x46] = KEY_PAUSE /* Ctrl+Pause */, [0x47] = KEY_HOME, [0x48] = KEY_UP,
     [0x49] = KEY_PAGEUP, [0x4b] = KEY_LEFT, [0x4d] = KEY_RIGHT, [0x4f] = KEY_END,
@@ -60,8 +61,8 @@ static const unsigned short sc_e0[0x80] = {
 int plh_scancode_to_evdev(unsigned scan, int extended)
 {
     /* Also accepts the form 0xE0xx / 0xE1xx. */
-    if ((scan & 0xff00) == 0xe000) { extended = 1; scan &= 0xff; }
-    else if ((scan & 0xff00) == 0xe100) { return (scan & 0xff) == 0x1d ? KEY_PAUSE : 0; }
+    if ((scan & ~0xffu) == 0xe000u) { extended = 1; scan &= 0xffu; }
+    else if ((scan & ~0xffu) == 0xe100u) { return (scan & 0xffu) == 0x1du ? KEY_PAUSE : 0; }
     if (!extended && scan == 0xf1) return KEY_HANJA;
     if (!extended && scan == 0xf2) return KEY_HANGEUL;
     if (scan >= 0x80) return 0;
@@ -138,6 +139,7 @@ static const struct { const char *n; int c; } names[] = {
 
 int plh_evdev_from_name(const char *name)
 {
+    if (!name || !*name) return 0;
     if (!strncasecmp(name, "KEY_", 4)) name += 4;
     if (name[0] && !name[1] && isalnum((unsigned char)name[0]))
         return plh_vk_to_evdev((unsigned)toupper((unsigned char)name[0]), 0);

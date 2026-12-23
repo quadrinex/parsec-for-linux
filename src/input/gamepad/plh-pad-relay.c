@@ -50,16 +50,30 @@ static int publish_interface(void)
     return 1;
 }
 
+static int build_driver_path(WCHAR dst[MAX_PATH], int create_dir)
+{
+    static const WCHAR sub[] = L"\\drivers";
+    static const WCHAR file[] = L"\\plh-vigem.sys";
+    const size_t sub_len = (sizeof sub / sizeof sub[0]) - 1;
+    const size_t file_len = (sizeof file / sizeof file[0]) - 1;
+    UINT slen = GetSystemDirectoryW(dst, MAX_PATH);
+    if (slen == 0 || slen >= MAX_PATH) { fprintf(stderr, "GetSystemDirectoryW failed\n"); return 0; }
+    if (dst[slen - 1] == L'\\') slen--;
+    if ((size_t)slen + sub_len + file_len + 1 > MAX_PATH) { fprintf(stderr, "driver path too long\n"); return 0; }
+    memcpy(dst + slen, sub, (sub_len + 1) * sizeof(WCHAR));
+    if (create_dir) CreateDirectoryW(dst, NULL);
+    memcpy(dst + slen + sub_len, file, (file_len + 1) * sizeof(WCHAR));
+    return 1;
+}
+
 static int install_driver(const char *src)
 {
-    WCHAR dst[MAX_PATH], bin[MAX_PATH];
-    GetSystemDirectoryW(dst, MAX_PATH);
-    wcscat(dst, L"\\drivers");
-    CreateDirectoryW(dst, NULL);
-    wcscat(dst, L"\\plh-vigem.sys");
+    WCHAR dst[MAX_PATH];
+    if (!build_driver_path(dst, 1)) return 0;
     if (src) {
         WCHAR wsrc[MAX_PATH];
-        MultiByteToWideChar(CP_UTF8, 0, src, -1, wsrc, MAX_PATH);
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, src, -1, wsrc, MAX_PATH);
+        if (wlen <= 0 || wlen > MAX_PATH) { fprintf(stderr, "driver source path too long or invalid\n"); return 0; }
         /* the service may hold the file; copy over it only when stopped (below) */
         SC_HANDLE m = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS);
         if (!m) return 0;
@@ -69,14 +83,12 @@ static int install_driver(const char *src)
         if (!CopyFileW(wsrc, dst, FALSE)) { fprintf(stderr, "copy driver: %lu\n", GetLastError()); CloseServiceHandle(m); return 0; }
         CloseServiceHandle(m);
     }
-    wcscpy(bin, L"\\??\\"); wcscat(bin, dst);
     SC_HANDLE m = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS);
     if (!m) return 0;
     SC_HANDLE s = OpenServiceW(m, SVC_NAME, SERVICE_ALL_ACCESS);
     if (!s)
         s = CreateServiceW(m, SVC_NAME, SVC_NAME, SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER, SERVICE_DEMAND_START,
                            SERVICE_ERROR_NORMAL, dst, NULL, NULL, NULL, NULL, NULL);
-    (void)bin;
     int ok = 0;
     if (s) {   /* start through a fresh handle: starting on the CreateService handle fails (1055) in a fresh prefix */
         CloseServiceHandle(s);
@@ -116,9 +128,7 @@ static int uninstall_driver(void)
         CloseServiceHandle(s);
     }
     CloseServiceHandle(m);
-    GetSystemDirectoryW(dst, MAX_PATH);
-    wcscat(dst, L"\\drivers\\plh-vigem.sys");
-    DeleteFileW(dst);
+    if (build_driver_path(dst, 0)) DeleteFileW(dst);
     return 1;
 }
 
@@ -139,7 +149,7 @@ int main(int argc, char **argv)
     HANDLE dev = CreateFileW(L"\\\\.\\PlhPad", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (dev == INVALID_HANDLE_VALUE) { fprintf(stderr, "open \\\\.\\PlhPad: %lu\n", GetLastError()); return 1; }
     printf("READY\n"); fflush(stdout);
-    if (setup_only) return 0;
+    if (setup_only) { CloseHandle(dev); return 0; }
 
     struct plh_conn *conn = NULL;
     struct plh_hello_reply hr;
@@ -148,8 +158,13 @@ int main(int argc, char **argv)
         st = plh_conn_open(&conn, PLH_CLIENT_INPUT, "plh-pad-relay", &hr);
         if (st != PLH_OK) Sleep(200);
     }
-    if (st != PLH_OK) { fprintf(stderr, "plh-pad-relay: bridge unavailable (%d)\n", st); return 1; }
-    if (!(hr.services & (1u << PLH_SVC_INPUT))) { fprintf(stderr, "plh-pad-relay: input service missing from the bridge\n"); return 1; }
+    if (st != PLH_OK) { fprintf(stderr, "plh-pad-relay: bridge unavailable (%d)\n", st); CloseHandle(dev); return 1; }
+    if (!(hr.services & (1u << PLH_SVC_INPUT))) {
+        fprintf(stderr, "plh-pad-relay: input service missing from the bridge\n");
+        plh_conn_close(conn);
+        CloseHandle(dev);
+        return 1;
+    }
 
     struct plh_input_gamepad state[PLH_PAD_SLOTS];
     memset(state, 0, sizeof state);
@@ -160,7 +175,11 @@ int main(int argc, char **argv)
         if (!DeviceIoControl(dev, IOCTL_PLH_PAD_GET_EVENTS, NULL, 0, ev, sizeof ev, &n, NULL)) { fprintf(stderr, "GET_EVENTS: %lu\n", GetLastError()); break; }
         n /= sizeof ev[0];
         for (DWORD i = 0; i < n; i++) {
-            struct plh_input_gamepad *g = &state[ev[i].slot % PLH_PAD_SLOTS];
+            if (ev[i].slot >= PLH_PAD_SLOTS) {
+                fprintf(stderr, "plh-pad-relay: ignoring invalid slot %u\n", ev[i].slot);
+                continue;
+            }
+            struct plh_input_gamepad *g = &state[ev[i].slot];
             g->index = ev[i].slot;
             if (ev[i].type == PLH_PAD_EVT_PLUG) { memset(g, 0, sizeof *g); g->index = ev[i].slot; g->connected = 1; }
             else if (ev[i].type == PLH_PAD_EVT_UNPLUG) { memset(g, 0, sizeof *g); g->index = ev[i].slot; }
@@ -176,5 +195,6 @@ int main(int argc, char **argv)
     }
 out:
     plh_conn_close(conn);   /* the bridge releases this client's virtual pads */
+    CloseHandle(dev);
     return 0;
 }

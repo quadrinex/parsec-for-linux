@@ -72,7 +72,7 @@ int main(int argc, char **argv)
             if (sscanf(argv[++i], "%d,%d,%dx%d", &d.x, &d.y, &d.w, &d.h) != 4) { fprintf(stderr, "--desktop X,Y,WxH\n"); return 2; }
         } else if (!strcmp(argv[i], "--settle") && i + 1 < argc) settle = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--no-flat")) flat = 0;
-        else { fprintf(stderr, "option inconnue %s\n", argv[i]); return 2; }
+        else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
     }
     char err[256];
     plh_input *in = plh_uinput_open(&d, err, sizeof err);
@@ -85,8 +85,15 @@ int main(int argc, char **argv)
     msleep(settle);   /* let udev/libinput/KWin discover the devices */
     if (i < argc) {
         /* arguments: commands separated by "," */
-        char buf[4096] = "";
-        for (; i < argc; i++) { strncat(buf, argv[i], sizeof buf - strlen(buf) - 2); strcat(buf, " "); }
+        char buf[4096];
+        size_t pos = 0;
+        buf[0] = '\0';
+        for (; i < argc && pos + 1 < sizeof buf; i++) {
+            int n = snprintf(buf + pos, sizeof buf - pos, "%s%s", pos ? " " : "", argv[i]);
+            if (n < 0) break;
+            if ((size_t)n >= sizeof buf - pos) { pos = sizeof buf - 1; break; }
+            pos += (size_t)n;
+        }
         for (char *s = buf, *e; s; s = e) {
             e = strchr(s, ','); if (e) *e++ = 0;
             char tmp[512]; snprintf(tmp, sizeof tmp, "%s", s);

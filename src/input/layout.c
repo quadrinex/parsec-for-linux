@@ -7,10 +7,50 @@
 #include <string.h>
 #include "plh_input.h"
 
+static char *read_cmd(const char *cmd, int check_status)
+{
+    const size_t max_cap = 2u << 20;   /* 2 MiB cap */
+    FILE *f = popen(cmd, "r");
+    if (!f) return NULL;
+    size_t cap = 16384, len = 0;
+    char *b = malloc(cap);
+    if (!b) { pclose(f); return NULL; }
+    for (;;) {
+        if (len + 1 >= cap) {
+            if (cap >= max_cap) {
+                /* Drain remaining stdout so the child never hits SIGPIPE. */
+                char sink[4096];
+                while (fread(sink, 1, sizeof sink, f) > 0) ;
+                break;
+            }
+            size_t ncap = cap * 2;
+            if (ncap > max_cap) ncap = max_cap;
+            char *nb = realloc(b, ncap);
+            if (!nb) {
+                char sink[4096];
+                while (fread(sink, 1, sizeof sink, f) > 0) ;
+                free(b);
+                pclose(f);
+                return NULL;
+            }
+            b = nb;
+            cap = ncap;
+        }
+        size_t r = fread(b + len, 1, cap - len - 1, f);
+        if (r == 0) break;
+        len += r;
+    }
+    b[len] = 0;
+    int rc = pclose(f);
+    if (check_status && rc != 0) { free(b); return NULL; }
+    return b;
+}
+
 /* kscreen-doctor -o text -> outputs. An output counts if it is "enabled", or is a virtual output, which
  * KWin prints as "disable unsupported" (it cannot be disabled) instead of "enabled". */
 int plh_parse_kscreen(const char *txt, struct plh_output *o, int max)
 {
+    if (!txt || !o || max <= 0) return 0;
     char *copy = strdup(txt), *save = NULL;
     if (!copy) return -1;
     int n = -1, enabled = 0;
@@ -24,7 +64,7 @@ int plh_parse_kscreen(const char *txt, struct plh_output *o, int max)
         clean[j] = 0;
         char *s = clean; while (*s == ' ' || *s == '\t') s++;
         if (!strncmp(s, "Output:", 7)) {
-            if (n >= 0 && enabled && o[n].w > 0) n++;
+            if (n >= 0 && enabled && o[n].w > 0 && o[n].h > 0) n++;
             if (n < 0) n = 0;
             if (n >= max) break;
             memset(&o[n], 0, sizeof o[n]);
@@ -36,21 +76,15 @@ int plh_parse_kscreen(const char *txt, struct plh_output *o, int max)
             else if (!strncmp(s, "Geometry:", 9)) sscanf(s, "Geometry: %d,%d %dx%d", &o[n].x, &o[n].y, &o[n].w, &o[n].h);
         }
     }
-    if (n >= 0 && n < max && enabled && o[n].w > 0) n++;
+    if (n >= 0 && n < max && enabled && o[n].w > 0 && o[n].h > 0) n++;
     free(copy);
     return n < 0 ? 0 : n;
 }
 
 int plh_kwin_outputs(struct plh_output *o, int max)
 {
-    FILE *f = popen("kscreen-doctor -o 2>/dev/null", "r");
-    if (!f) return -1;
-    size_t cap = 16384, len = 0, r;
-    char *b = malloc(cap);
-    if (!b) { pclose(f); return -1; }
-    while (len + 1 < cap && (r = fread(b + len, 1, cap - len - 1, f)) > 0) len += r;
-    b[len] = 0;
-    pclose(f);
+    char *b = read_cmd("kscreen-doctor -o 2>/dev/null", 0);
+    if (!b) return -1;
     int n = plh_parse_kscreen(b, o, max);
     free(b);
     return n;
@@ -97,9 +131,13 @@ int plh_redirect_map(const struct plh_redir *r, int n, int wx, int wy, int *kx, 
     for (int i = 0; i < n; i++) {
         const plh_rect *f = &r[i].from, *t = &r[i].to;
         if (f->w <= 0 || f->h <= 0 || t->w <= 0 || t->h <= 0) continue;
-        if (wx < f->x || wy < f->y || wx >= f->x + f->w || wy >= f->y + f->h) continue;
-        *kx = t->x + (int)(((long long)(wx - f->x) * t->w) / f->w);
-        *ky = t->y + (int)(((long long)(wy - f->y) * t->h) / f->h);
+        int64_t fx1 = (int64_t)f->x + (int64_t)f->w;
+        int64_t fy1 = (int64_t)f->y + (int64_t)f->h;
+        if ((int64_t)wx < f->x || (int64_t)wy < f->y || (int64_t)wx >= fx1 || (int64_t)wy >= fy1) continue;
+        int64_t dx = (int64_t)wx - (int64_t)f->x;
+        int64_t dy = (int64_t)wy - (int64_t)f->y;
+        *kx = (int)((int64_t)t->x + (dx * (int64_t)t->w) / (int64_t)f->w);
+        *ky = (int)((int64_t)t->y + (dy * (int64_t)t->h) / (int64_t)f->h);
         return 1;
     }
     return 0;
@@ -145,29 +183,32 @@ int plh_kwin_primary_translation(const struct plh_output *k, int nk, int *tx, in
 /* wlr-randr: "NAME \"desc\"", then "Enabled: yes", "1920x1080 px, 60 Hz (current)", "Position: x,y". */
 int plh_parse_wlr_randr(const char *txt, struct plh_output *o, int max)
 {
-    int n = 0, en = 1;
+    if (!txt || !o || max <= 0) return 0;
+    int n = 0, en = 1, skip = 0;
     char *copy = strdup(txt), *save = NULL;
     if (!copy) return -1;
     for (char *l = strtok_r(copy, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {
         if (*l != ' ' && *l != '\t') {
             if (n < max) {
-                memset(&o[n], 0, sizeof o[n]); en = 1;
+                memset(&o[n], 0, sizeof o[n]); en = 1; skip = 0;
                 sscanf(l, "%31s", o[n].name);
                 n++;
+            } else {
+                skip = 1;
             }
             continue;
         }
-        if (!n) continue;
+        if (!n || skip) continue;
         struct plh_output *c = &o[n - 1];
         char *s = l; while (*s == ' ' || *s == '\t') s++;
         if (!strncmp(s, "Enabled:", 8)) en = !strstr(s, "no");
         else if (!strncmp(s, "Position:", 9)) sscanf(s, "Position: %d,%d", &c->x, &c->y);
         else if (strstr(s, "(current)")) sscanf(s, "%dx%d", &c->w, &c->h);
-        if (!en) c->w = 0;
+        if (!en) { c->w = 0; c->h = 0; }
     }
     free(copy);
     int k = 0;                         /* drop disabled outputs / outputs without a mode */
-    for (int i = 0; i < n; i++) if (o[i].w > 0) { if (k != i) o[k] = o[i]; k++; }
+    for (int i = 0; i < n; i++) if (o[i].w > 0 && o[i].h > 0) { if (k != i) o[k] = o[i]; k++; }
     for (int i = 0; i < k; i++) if (o[i].x == 0 && o[i].y == 0) { o[i].priority = 1; break; }
     return k;
 }
@@ -175,6 +216,7 @@ int plh_parse_wlr_randr(const char *txt, struct plh_output *o, int max)
 /* xrandr --query: "DP-2 connected primary 1920x1080+1920+0 (…)". */
 int plh_parse_xrandr(const char *txt, struct plh_output *o, int max)
 {
+    if (!txt || !o || max <= 0) return 0;
     int n = 0;
     char *copy = strdup(txt), *save = NULL;
     if (!copy) return -1;
@@ -187,6 +229,7 @@ int plh_parse_xrandr(const char *txt, struct plh_output *o, int max)
         if (!strncmp(g, " primary", 8)) { prim = 1; g += 8; }
         if (sscanf(l, "%31s", name) != 1) continue;
         if (sscanf(g, " %dx%d+%d+%d", &w, &h, &x, &y) != 4) continue;
+        if (w <= 0 || h <= 0) continue;
         memset(&o[n], 0, sizeof o[n]);
         snprintf(o[n].name, sizeof o[n].name, "%s", name);
         o[n].x = x; o[n].y = y; o[n].w = w; o[n].h = h; o[n].priority = prim;
@@ -199,6 +242,7 @@ int plh_parse_xrandr(const char *txt, struct plh_output *o, int max)
 /* swaymsg -t get_outputs -r : crude extraction of "name" then "rect":{"x","y","width","height"}. */
 int plh_parse_sway_json(const char *txt, struct plh_output *o, int max)
 {
+    if (!txt || !o || max <= 0) return 0;
     int n = 0;
     const char *p = txt;
     while (n < max && (p = strstr(p, "\"name\""))) {
@@ -209,12 +253,23 @@ int plh_parse_sway_json(const char *txt, struct plh_output *o, int max)
         const char *r = strstr(q, "\"rect\"");
         const char *nx = strstr(q, "\"name\"");
         if (!r || (nx && nx < r)) { p = q; continue; }
+        /* If "active" is present for this output object, require it to be true. */
+        const char *act = strstr(q, "\"active\"");
+        if (act && (!nx || act < nx)) {
+            const char *v = strchr(act + 8, ':');
+            if (v) {
+                v++;
+                while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') v++;
+                if (strncmp(v, "true", 4) != 0) { p = r + 6; continue; }
+            }
+        }
         int x, y, w, h;
         const char *a;
-        if (!(a = strstr(r, "\"x\"")) || sscanf(a, "\"x\": %d", &x) != 1) break;
-        if (!(a = strstr(r, "\"y\"")) || sscanf(a, "\"y\": %d", &y) != 1) break;
-        if (!(a = strstr(r, "\"width\"")) || sscanf(a, "\"width\": %d", &w) != 1) break;
-        if (!(a = strstr(r, "\"height\"")) || sscanf(a, "\"height\": %d", &h) != 1) break;
+        if (!(a = strstr(r, "\"x\"")) || (nx && a > nx) || sscanf(a, "\"x\": %d", &x) != 1) { p = r + 6; continue; }
+        if (!(a = strstr(r, "\"y\"")) || (nx && a > nx) || sscanf(a, "\"y\": %d", &y) != 1) { p = r + 6; continue; }
+        if (!(a = strstr(r, "\"width\"")) || (nx && a > nx) || sscanf(a, "\"width\": %d", &w) != 1) { p = r + 6; continue; }
+        if (!(a = strstr(r, "\"height\"")) || (nx && a > nx) || sscanf(a, "\"height\": %d", &h) != 1) { p = r + 6; continue; }
+        if (w <= 0 || h <= 0) { p = r + 6; continue; }
         memset(&o[n], 0, sizeof o[n]);
         snprintf(o[n].name, sizeof o[n].name, "%s", name);
         o[n].x = x; o[n].y = y; o[n].w = w; o[n].h = h;
@@ -227,15 +282,7 @@ int plh_parse_sway_json(const char *txt, struct plh_output *o, int max)
 
 static char *run_cmd(const char *cmd)
 {
-    FILE *f = popen(cmd, "r");
-    if (!f) return NULL;
-    size_t cap = 16384, len = 0;
-    char *b = malloc(cap);
-    if (!b) { pclose(f); return NULL; }
-    size_t r;
-    while (len + 1 < cap && (r = fread(b + len, 1, cap - len - 1, f)) > 0) len += r;
-    b[len] = 0;
-    return pclose(f) == 0 ? b : (free(b), NULL);
+    return read_cmd(cmd, 1);
 }
 
 /* Automatic selection: KWin (kscreen-doctor) if KDE; else wlroots (wlr-randr, swaymsg);

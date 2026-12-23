@@ -28,79 +28,16 @@ static HHOOK hm, hk;
 static struct plh_conn *conn;
 static int dry, passthrough, verbose;
 static volatile LONG sent, failed;
+static volatile LONG connected;
 
-static void ship(const struct plh_input_ev *ev, int n)
-{
-    if (verbose || dry) {
-        for (int i = 0; i < n; i++)
-            printf("EV type=%u flags=0x%x code=0x%x a=%d b=%d\n", ev[i].type, ev[i].flags, ev[i].code, ev[i].a, ev[i].b);
-        fflush(stdout);
-    }
-    if (dry || !conn) return;
-    struct { struct plh_input_events_hdr h; struct plh_input_ev e[2]; } m;
-    m.h.count = (uint32_t)n; m.h.reserved = 0;
-    memcpy(m.e, ev, sizeof(ev[0]) * (size_t)n);
-    if (plh_conn_send(conn, PLH_MSG_INPUT_EVENTS, &m, (uint32_t)(sizeof m.h + sizeof(ev[0]) * (size_t)n)) == PLH_OK)
-        InterlockedIncrement(&sent);
-    else
-        InterlockedIncrement(&failed);
-}
-
-static LRESULT CALLBACK mouse_ll(int code, WPARAM wp, LPARAM lp)
-{
-    if (code != HC_ACTION) return CallNextHookEx(hm, code, wp, lp);
-    const MSLLHOOKSTRUCT *m = (const MSLLHOOKSTRUCT *)lp;
-    if (!(m->flags & LLMHF_INJECTED)) return CallNextHookEx(hm, code, wp, lp);
-    struct plh_input_ev ev[2];
-    memset(ev, 0, sizeof ev);
-    int n = 1;
-    ev[0].time_ms = m->time;
-    switch (wp) {
-    case WM_MOUSEMOVE: {
-        POINT c; GetCursorPos(&c);
-        ev[0].type = PLH_IEV_MOVE_ABS; ev[0].a = m->pt.x; ev[0].b = m->pt.y;
-        ev[1].type = PLH_IEV_MOVE_REL; ev[1].flags = PLH_IEV_F_INFERRED;
-        ev[1].a = m->pt.x - c.x; ev[1].b = m->pt.y - c.y; ev[1].time_ms = m->time;
-        n = 2;
-        break;
-    }
-    case WM_LBUTTONDOWN: case WM_LBUTTONUP:
-        ev[0].type = PLH_IEV_BUTTON; ev[0].code = PLH_IBTN_LEFT; ev[0].b = wp == WM_LBUTTONDOWN; break;
-    case WM_RBUTTONDOWN: case WM_RBUTTONUP:
-        ev[0].type = PLH_IEV_BUTTON; ev[0].code = PLH_IBTN_RIGHT; ev[0].b = wp == WM_RBUTTONDOWN; break;
-    case WM_MBUTTONDOWN: case WM_MBUTTONUP:
-        ev[0].type = PLH_IEV_BUTTON; ev[0].code = PLH_IBTN_MIDDLE; ev[0].b = wp == WM_MBUTTONDOWN; break;
-    case WM_XBUTTONDOWN: case WM_XBUTTONUP:
-        ev[0].type = PLH_IEV_BUTTON;
-        ev[0].code = HIWORD(m->mouseData) == XBUTTON2 ? PLH_IBTN_X2 : PLH_IBTN_X1;
-        ev[0].b = wp == WM_XBUTTONDOWN; break;
-    case WM_MOUSEWHEEL:
-        ev[0].type = PLH_IEV_WHEEL; ev[0].a = (short)HIWORD(m->mouseData); break;
-    case WM_MOUSEHWHEEL:
-        ev[0].type = PLH_IEV_WHEEL; ev[0].b = (short)HIWORD(m->mouseData); break;
-    default:
-        return CallNextHookEx(hm, code, wp, lp);
-    }
-    ship(ev, n);
-    return passthrough ? CallNextHookEx(hm, code, wp, lp) : 1;
-}
-
-static LRESULT CALLBACK kbd_ll(int code, WPARAM wp, LPARAM lp)
-{
-    if (code != HC_ACTION) return CallNextHookEx(hk, code, wp, lp);
-    const KBDLLHOOKSTRUCT *k = (const KBDLLHOOKSTRUCT *)lp;
-    if (!(k->flags & LLKHF_INJECTED)) return CallNextHookEx(hk, code, wp, lp);
-    struct plh_input_ev ev;
-    memset(&ev, 0, sizeof ev);
-    ev.type = PLH_IEV_KEY;
-    ev.code = (uint16_t)k->scanCode;      /* 0 if the caller only gave the VK */
-    ev.a = (int32_t)k->vkCode;
-    ev.b = !(k->flags & LLKHF_UP);
-    ev.flags = (k->flags & LLKHF_EXTENDED) ? PLH_IEV_F_EXTENDED : 0;
-    ev.time_ms = k->time;
-    ship(&ev, 1);
-    return passthrough ? CallNextHookEx(hk, code, wp, lp) : 1;
-}
+#define RING_CAP 4096
+static struct plh_input_ev ring[RING_CAP];
+static unsigned ring_head, ring_tail, ring_count;
+static int layout_pending;
+static int worker_stop;
+static CRITICAL_SECTION q_lock;
+static HANDLE q_wake;
+static int lock_init_done;
 
 struct mons { struct plh_input_layout_hdr h; struct plh_input_monitor m[16]; };
 static BOOL CALLBACK mon_cb(HMONITOR hmon, HDC dc, LPRECT r, LPARAM lp)
@@ -117,21 +54,214 @@ static BOOL CALLBACK mon_cb(HMONITOR hmon, HDC dc, LPRECT r, LPARAM lp)
     return TRUE;
 }
 
-static void send_layout(void)
+static int send_layout(void)
 {
     struct mons ms;
     memset(&ms, 0, sizeof ms);
     EnumDisplayMonitors(NULL, NULL, mon_cb, (LPARAM)&ms);
     for (uint32_t i = 0; i < ms.h.count; i++)
         printf("monitor %d,%d %dx%d%s\n", ms.m[i].x, ms.m[i].y, ms.m[i].w, ms.m[i].h, ms.m[i].primary ? " primary" : "");
-    if (!conn) return;
+    if (!conn || ms.h.count == 0) {
+        if (ms.h.count == 0) fprintf(stderr, "plh-input-hook: no monitors enumerated, skipping SET_LAYOUT\n");
+        fflush(stdout);
+        return PLH_OK;
+    }
     struct plh_input_layout_reply r; uint32_t rl = 0;
     memset(&r, 0, sizeof r);
     int st = plh_conn_request(conn, PLH_MSG_INPUT_SET_LAYOUT, &ms,
                               (uint32_t)(sizeof ms.h + ms.h.count * sizeof ms.m[0]), &r, sizeof r, &rl, 3000);
-    printf("layout status=%d/%d translation=%+d,%+d kwin_desktop=%d,%d %dx%d\n", st, r.status, r.tx, r.ty,
-           r.desk_x, r.desk_y, r.desk_w, r.desk_h);
+    if (st == PLH_OK && rl >= sizeof r) {
+        printf("layout status=%d/%d translation=%+d,%+d kwin_desktop=%d,%d %dx%d\n", st, r.status, r.tx, r.ty,
+               r.desk_x, r.desk_y, r.desk_w, r.desk_h);
+    } else {
+        printf("layout request failed: status=%d\n", st);
+    }
     fflush(stdout);
+    return st;
+}
+
+static void drop_connection(const char *reason)
+{
+    InterlockedExchange(&connected, 0);
+    if (conn) {
+        plh_conn_close(conn);
+        conn = NULL;
+    }
+    EnterCriticalSection(&q_lock);
+    ring_head = ring_tail = ring_count = 0;
+    LeaveCriticalSection(&q_lock);
+    fprintf(stderr, "plh-input-hook: %s; passing input through\n", reason);
+}
+
+static DWORD WINAPI worker_main(LPVOID arg)
+{
+    (void)arg;
+    for (;;) {
+        struct plh_input_ev batch[64];
+        unsigned n = 0;
+        int do_layout = 0;
+        int stop = 0;
+
+        EnterCriticalSection(&q_lock);
+        if (layout_pending) {
+            do_layout = 1;
+            layout_pending = 0;
+        }
+        while (n < 64 && ring_count > 0) {
+            batch[n++] = ring[ring_head];
+            ring_head = (ring_head + 1) % RING_CAP;
+            ring_count--;
+        }
+        stop = worker_stop;
+        LeaveCriticalSection(&q_lock);
+
+        if (n == 0 && !do_layout) {
+            if (stop) break;
+            if (!InterlockedCompareExchange(&connected, 0, 0)) {
+                WaitForSingleObject(q_wake, 1000);
+                EnterCriticalSection(&q_lock);
+                stop = worker_stop;
+                LeaveCriticalSection(&q_lock);
+                if (stop) break;
+                struct plh_hello_reply hr;
+                struct plh_conn *nc = NULL;
+                int st = plh_conn_open(&nc, PLH_CLIENT_INPUT, "plh-input-hook", &hr);
+                if (st == PLH_OK && (hr.services & (1u << PLH_SVC_INPUT))) {
+                    conn = nc;
+                    InterlockedExchange(&connected, 1);
+                    fprintf(stderr, "plh-input-hook: reconnected to bridge\n");
+                    if (send_layout() == PLH_E_IO)
+                        drop_connection("bridge connection lost during layout sync");
+                } else {
+                    if (nc) plh_conn_close(nc);
+                }
+            } else {
+                WaitForSingleObject(q_wake, INFINITE);
+            }
+            continue;
+        }
+
+        if (do_layout && conn) {
+            if (send_layout() == PLH_E_IO)
+                drop_connection("bridge connection lost during layout update");
+        }
+
+        if (n > 0) {
+            if (verbose) {
+                for (unsigned i = 0; i < n; i++)
+                    printf("EV type=%u flags=0x%x code=0x%x a=%d b=%d\n",
+                           batch[i].type, batch[i].flags, batch[i].code, batch[i].a, batch[i].b);
+                fflush(stdout);
+            }
+            if (conn) {
+                struct { struct plh_input_events_hdr h; struct plh_input_ev e[64]; } m;
+                m.h.count = n; m.h.reserved = 0;
+                memcpy(m.e, batch, sizeof(batch[0]) * n);
+                int st = plh_conn_send(conn, PLH_MSG_INPUT_EVENTS, &m,
+                                       (uint32_t)(sizeof m.h + sizeof(batch[0]) * n));
+                if (st == PLH_OK) {
+                    InterlockedExchangeAdd(&sent, (LONG)n);
+                } else {
+                    InterlockedExchangeAdd(&failed, (LONG)n);
+                    if (st == PLH_E_IO)
+                        drop_connection("bridge connection lost");
+                }
+            } else {
+                InterlockedExchangeAdd(&failed, (LONG)n);
+            }
+        }
+    }
+    return 0;
+}
+
+static void ship(const struct plh_input_ev *ev, int n)
+{
+    if (dry) {
+        for (int i = 0; i < n; i++)
+            printf("EV type=%u flags=0x%x code=0x%x a=%d b=%d\n", ev[i].type, ev[i].flags, ev[i].code, ev[i].a, ev[i].b);
+        fflush(stdout);
+        return;
+    }
+    int dropped = 0;
+    EnterCriticalSection(&q_lock);
+    if (ring_count + (unsigned)n <= RING_CAP) {
+        for (int i = 0; i < n; i++) {
+            ring[ring_tail] = ev[i];
+            ring_tail = (ring_tail + 1) % RING_CAP;
+            ring_count++;
+        }
+    } else {
+        dropped = n;
+    }
+    LeaveCriticalSection(&q_lock);
+    if (dropped) InterlockedExchangeAdd(&failed, (LONG)dropped);
+    else if (q_wake) SetEvent(q_wake);
+}
+
+static LRESULT CALLBACK mouse_ll(int code, WPARAM wp, LPARAM lp)
+{
+    if (code != HC_ACTION) return CallNextHookEx(hm, code, wp, lp);
+    const MSLLHOOKSTRUCT *m = (const MSLLHOOKSTRUCT *)lp;
+    if (!(m->flags & LLMHF_INJECTED)) return CallNextHookEx(hm, code, wp, lp);
+    if (!dry && !InterlockedCompareExchange(&connected, 0, 0))
+        return CallNextHookEx(hm, code, wp, lp);
+    struct plh_input_ev ev[2];
+    memset(ev, 0, sizeof ev);
+    int n = 1;
+    ev[0].time_ms = m->time;
+    switch (wp) {
+    case WM_MOUSEMOVE: {
+        POINT c;
+        ev[0].type = PLH_IEV_MOVE_ABS; ev[0].a = m->pt.x; ev[0].b = m->pt.y;
+        if (GetCursorPos(&c)) {
+            ev[1].type = PLH_IEV_MOVE_REL; ev[1].flags = PLH_IEV_F_INFERRED;
+            ev[1].a = m->pt.x - c.x; ev[1].b = m->pt.y - c.y; ev[1].time_ms = m->time;
+            n = 2;
+        }
+        break;
+    }
+    case WM_LBUTTONDOWN: case WM_LBUTTONUP:
+        ev[0].type = PLH_IEV_BUTTON; ev[0].code = PLH_IBTN_LEFT; ev[0].b = wp == WM_LBUTTONDOWN; break;
+    case WM_RBUTTONDOWN: case WM_RBUTTONUP:
+        ev[0].type = PLH_IEV_BUTTON; ev[0].code = PLH_IBTN_RIGHT; ev[0].b = wp == WM_RBUTTONDOWN; break;
+    case WM_MBUTTONDOWN: case WM_MBUTTONUP:
+        ev[0].type = PLH_IEV_BUTTON; ev[0].code = PLH_IBTN_MIDDLE; ev[0].b = wp == WM_MBUTTONDOWN; break;
+    case WM_XBUTTONDOWN: case WM_XBUTTONUP: {
+        WORD xb = HIWORD(m->mouseData);
+        if (xb != XBUTTON1 && xb != XBUTTON2) return CallNextHookEx(hm, code, wp, lp);
+        ev[0].type = PLH_IEV_BUTTON;
+        ev[0].code = xb == XBUTTON2 ? PLH_IBTN_X2 : PLH_IBTN_X1;
+        ev[0].b = wp == WM_XBUTTONDOWN;
+        break;
+    }
+    case WM_MOUSEWHEEL:
+        ev[0].type = PLH_IEV_WHEEL; ev[0].a = (short)HIWORD(m->mouseData); break;
+    case WM_MOUSEHWHEEL:
+        ev[0].type = PLH_IEV_WHEEL; ev[0].b = (short)HIWORD(m->mouseData); break;
+    default:
+        return CallNextHookEx(hm, code, wp, lp);
+    }
+    ship(ev, n);
+    return passthrough ? CallNextHookEx(hm, code, wp, lp) : 1;
+}
+
+static LRESULT CALLBACK kbd_ll(int code, WPARAM wp, LPARAM lp)
+{
+    if (code != HC_ACTION) return CallNextHookEx(hk, code, wp, lp);
+    const KBDLLHOOKSTRUCT *k = (const KBDLLHOOKSTRUCT *)lp;
+    if (!(k->flags & LLKHF_INJECTED)) return CallNextHookEx(hk, code, wp, lp);
+    if (!dry && !InterlockedCompareExchange(&connected, 0, 0))
+        return CallNextHookEx(hk, code, wp, lp);
+    struct plh_input_ev ev;
+    memset(&ev, 0, sizeof ev);
+    ev.type = PLH_IEV_KEY;
+    ev.code = (uint16_t)k->scanCode;      /* 0 if the caller only gave the VK */
+    ev.a = (int32_t)k->vkCode;
+    ev.b = !(k->flags & LLKHF_UP);
+    ev.flags = (k->flags & LLKHF_EXTENDED) ? PLH_IEV_F_EXTENDED : 0;
+    ev.time_ms = k->time;
+    ship(&ev, 1);
+    return passthrough ? CallNextHookEx(hk, code, wp, lp) : 1;
 }
 
 /* Screens moved or (un)plugged: resend once the burst of changes is over. */
@@ -141,13 +271,29 @@ static void send_layout(void)
 static LRESULT CALLBACK layout_proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
 {
     if (m == WM_DISPLAYCHANGE) { SetTimer(w, LAYOUT_TIMER, LAYOUT_DELAY_MS, NULL); return 0; }
-    if (m == WM_TIMER && wp == LAYOUT_TIMER) { KillTimer(w, LAYOUT_TIMER); send_layout(); return 0; }
+    if (m == WM_TIMER && wp == LAYOUT_TIMER) {
+        KillTimer(w, LAYOUT_TIMER);
+        if (dry) {
+            send_layout();
+        } else {
+            EnterCriticalSection(&q_lock);
+            layout_pending = 1;
+            LeaveCriticalSection(&q_lock);
+            if (q_wake) SetEvent(q_wake);
+        }
+        return 0;
+    }
     return DefWindowProcW(w, m, wp, lp);
 }
 
 int main(int argc, char **argv)
 {
-    int secs = 0;
+    int secs = 0, rc = 1;
+    int orig_acc[3] = { 0, 0, 0 };
+    int have_orig_acc = 0;
+    HANDLE worker_th = NULL;
+    HWND lw = NULL;
+
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--dry-run")) dry = 1;
         else if (!strcmp(argv[i], "--passthrough")) passthrough = 1;
@@ -159,18 +305,39 @@ int main(int argc, char **argv)
         struct plh_hello_reply hr;
         int st = plh_conn_open(&conn, PLH_CLIENT_INPUT, "plh-input-hook", &hr);
         if (st != PLH_OK) { fprintf(stderr, "plh-input-hook: bridge unavailable (%d)\n", st); return 1; }
-        if (!(hr.services & (1u << PLH_SVC_INPUT))) { fprintf(stderr, "plh-input-hook: input service missing from the bridge\n"); return 1; }
+        if (!(hr.services & (1u << PLH_SVC_INPUT))) {
+            fprintf(stderr, "plh-input-hook: input service missing from the bridge\n");
+            plh_conn_close(conn);
+            conn = NULL;
+            return 1;
+        }
+        InterlockedExchange(&connected, 1);
     }
-    send_layout();
+    if (send_layout() == PLH_E_IO && !dry) {
+        InterlockedExchange(&connected, 0);
+        if (conn) { plh_conn_close(conn); conn = NULL; }
+    }
+    have_orig_acc = SystemParametersInfoW(SPI_GETMOUSE, 0, orig_acc, 0) != 0;
     int acc[3] = { 0, 0, 0 };
     if (!SystemParametersInfoW(SPI_SETMOUSE, 0, acc, 0)) fprintf(stderr, "SPI_SETMOUSE failed\n");
+
+    if (!dry) {
+        InitializeCriticalSection(&q_lock);
+        lock_init_done = 1;
+        q_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (!q_wake) { fprintf(stderr, "CreateEvent: %lu\n", GetLastError()); goto out; }
+        worker_th = CreateThread(NULL, 0, worker_main, NULL, 0, NULL);
+        if (!worker_th) { fprintf(stderr, "CreateThread: %lu\n", GetLastError()); goto out; }
+    }
+
     HINSTANCE hi = GetModuleHandleW(NULL);
     hm = SetWindowsHookExW(WH_MOUSE_LL, mouse_ll, hi, 0);
     hk = SetWindowsHookExW(WH_KEYBOARD_LL, kbd_ll, hi, 0);
-    if (!hm || !hk) { fprintf(stderr, "SetWindowsHookEx: %lu\n", GetLastError()); return 1; }
+    if (!hm || !hk) { fprintf(stderr, "SetWindowsHookEx: %lu\n", GetLastError()); goto out; }
+
     /* A hidden top-level window: message-only windows do not get WM_DISPLAYCHANGE. */
     WNDCLASSW wc = { .lpfnWndProc = layout_proc, .hInstance = hi, .lpszClassName = L"PlhInputHookLayout" };
-    if (!RegisterClassW(&wc) || !CreateWindowExW(0, wc.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0, NULL, NULL, hi, NULL))
+    if (!RegisterClassW(&wc) || !(lw = CreateWindowExW(0, wc.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0, NULL, NULL, hi, NULL)))
         fprintf(stderr, "layout window: %lu\n", GetLastError());
     printf("READY%s%s\n", dry ? " dry-run" : "", passthrough ? " passthrough" : "");
     fflush(stdout);
@@ -180,12 +347,27 @@ int main(int argc, char **argv)
         if (msg.message == WM_TIMER && !msg.hwnd) break;
         DispatchMessageW(&msg);
     }
-    UnhookWindowsHookEx(hm);
-    UnhookWindowsHookEx(hk);
+    rc = 0;
+out:
+    if (hm) { UnhookWindowsHookEx(hm); hm = NULL; }
+    if (hk) { UnhookWindowsHookEx(hk); hk = NULL; }
+    if (lw) { DestroyWindow(lw); lw = NULL; }
+    if (worker_th) {
+        EnterCriticalSection(&q_lock);
+        worker_stop = 1;
+        LeaveCriticalSection(&q_lock);
+        if (q_wake) SetEvent(q_wake);
+        WaitForSingleObject(worker_th, 5000);
+        CloseHandle(worker_th);
+    }
+    if (have_orig_acc) SystemParametersInfoW(SPI_SETMOUSE, 0, orig_acc, 0);
     if (conn) {
         plh_conn_request(conn, PLH_MSG_INPUT_RELEASE_ALL, NULL, 0, NULL, 0, NULL, 1000);
         plh_conn_close(conn);
+        conn = NULL;
     }
-    printf("END sent=%ld failed=%ld\n", sent, failed);
-    return 0;
+    if (q_wake) { CloseHandle(q_wake); q_wake = NULL; }
+    if (lock_init_done) { DeleteCriticalSection(&q_lock); lock_init_done = 0; }
+    if (rc == 0) printf("END sent=%ld failed=%ld\n", sent, failed);
+    return rc;
 }

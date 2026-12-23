@@ -32,8 +32,16 @@ static int emit(int fd, int type, int code, int val)
     struct input_event ev;
     memset(&ev, 0, sizeof ev);
     ev.type = (unsigned short)type; ev.code = (unsigned short)code; ev.value = val;
-    return write(fd, &ev, sizeof ev) == (ssize_t)sizeof ev ? 0 : -errno;
+    ssize_t n;
+    do {
+        n = write(fd, &ev, sizeof ev);
+    } while (n < 0 && errno == EINTR);
+    if (n != (ssize_t)sizeof ev)
+        return n < 0 ? -errno : -EIO;
+    return 0;
 }
+
+static int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
 plh_pad *plh_pad_create(int index, char *err, size_t errlen)
 {
@@ -74,20 +82,41 @@ plh_pad *plh_pad_create(int index, char *err, size_t errlen)
 
 int plh_pad_update(plh_pad *p, unsigned buttons, int lt, int rt, int lx, int ly, int rx, int ry)
 {
+    if (!p) return -EINVAL;
     int r = 0, ch = 0;
+    lx = clampi(lx, -32768, 32767);
+    ly = clampi(ly, -32768, 32767);
+    rx = clampi(rx, -32768, 32767);
+    ry = clampi(ry, -32768, 32767);
+    lt = clampi(lt, 0, 255);
+    rt = clampi(rt, 0, 255);
     int ax[6] = { lx, -1 - ly, rx, -1 - ry, lt, rt };
     int hx = ((buttons & 0x8) ? 1 : 0) - ((buttons & 0x4) ? 1 : 0);
     int hy = ((buttons & 0x2) ? 1 : 0) - ((buttons & 0x1) ? 1 : 0);
     for (int i = 0; i < 11 && !r; i++) {
         int v = (buttons & btnmap[i].mask) != 0;
-        if (v != p->btn[i] || !p->init) { p->btn[i] = v; r = emit(p->fd, EV_KEY, btnmap[i].code, v); ch = 1; }
+        if (v != p->btn[i] || !p->init) {
+            r = emit(p->fd, EV_KEY, btnmap[i].code, v);
+            if (!r) { p->btn[i] = v; ch = 1; }
+        }
     }
-    for (int i = 0; i < 6 && !r; i++)
-        if (ax[i] != p->axis[i] || !p->init) { p->axis[i] = ax[i]; r = emit(p->fd, EV_ABS, axcode[i], ax[i]); ch = 1; }
-    if (!r && (hx != p->hx || !p->init)) { p->hx = hx; r = emit(p->fd, EV_ABS, ABS_HAT0X, hx); ch = 1; }
-    if (!r && (hy != p->hy || !p->init)) { p->hy = hy; r = emit(p->fd, EV_ABS, ABS_HAT0Y, hy); ch = 1; }
-    p->init = 1;
-    return r ? r : (ch ? emit(p->fd, EV_SYN, SYN_REPORT, 0) : 0);
+    for (int i = 0; i < 6 && !r; i++) {
+        if (ax[i] != p->axis[i] || !p->init) {
+            r = emit(p->fd, EV_ABS, axcode[i], ax[i]);
+            if (!r) { p->axis[i] = ax[i]; ch = 1; }
+        }
+    }
+    if (!r && (hx != p->hx || !p->init)) {
+        r = emit(p->fd, EV_ABS, ABS_HAT0X, hx);
+        if (!r) { p->hx = hx; ch = 1; }
+    }
+    if (!r && (hy != p->hy || !p->init)) {
+        r = emit(p->fd, EV_ABS, ABS_HAT0Y, hy);
+        if (!r) { p->hy = hy; ch = 1; }
+    }
+    if (!r && ch) r = emit(p->fd, EV_SYN, SYN_REPORT, 0);
+    if (!r) p->init = 1;
+    return r;
 }
 
 void plh_pad_destroy(plh_pad *p)

@@ -12,14 +12,16 @@
 #include <ntstrsafe.h>
 #include "plh_pad_drv.h"
 
-#define VIGEM_DEVTYPE      0x2A
-#define VIGEM_FN_PLUGIN    0x801
-#define VIGEM_FN_UNPLUG    0x802
-#define VIGEM_FN_VERSION   0x803
-#define VIGEM_FN_READY     0x804
-#define VIGEM_FN_XUSB_BASE 0xA00   /* notification / submit / user index live from here on */
-#define VIGEM_X360_WIRED   0
-#define XUSB_SUBMIT_LEN    20      /* {Size, SerialNo, XUSB_REPORT(12)} */
+#define VIGEM_DEVTYPE            0x2A
+#define VIGEM_FN_PLUGIN          0x801
+#define VIGEM_FN_UNPLUG          0x802
+#define VIGEM_FN_VERSION         0x803
+#define VIGEM_FN_READY           0x804
+#define VIGEM_FN_XUSB_NOTIFY     0xA00   /* IOCTL_XUSB_REQUEST_NOTIFICATION */
+#define VIGEM_FN_XUSB_SUBMIT     0xA01   /* IOCTL_XUSB_SUBMIT_REPORT */
+#define VIGEM_FN_XUSB_USER_INDEX 0xA02   /* IOCTL_XUSB_GET_USER_INDEX */
+#define VIGEM_X360_WIRED         0
+#define XUSB_SUBMIT_LEN          20      /* {Size, SerialNo, XUSB_REPORT(12)} */
 
 #define LINK_BUS  L"\\??\\ROOT#PLHVIGEM#0001#{96E42B22-F5E9-42F8-B043-ED0F932F014F}"
 #define LINK_PRIV L"\\??\\PlhPad"
@@ -27,13 +29,14 @@
 #define MAXPEND 8
 
 struct target { int used; ULONG serial; PFILE_OBJECT owner; };
+struct pend_irp { IRP *irp; ULONG serial; };
 
 static DEVICE_OBJECT *g_dev;
 static KSPIN_LOCK g_lock;
 static struct target g_t[PLH_PAD_SLOTS];
 static struct plh_pad_evt g_q[EVQ];
 static ULONG g_qh, g_qn;
-static IRP *g_pend[MAXPEND];
+static struct pend_irp g_pend[MAXPEND];
 static LONG g_logn;
 
 static void logf_(const char *fmt, ULONG a, ULONG b, ULONG c, ULONG d)
@@ -70,11 +73,27 @@ static int find(ULONG serial)
     return -1;
 }
 
-static void unplug_slot(int i)   /* caller holds g_lock */
+static void collect_pend_serial(ULONG serial, IRP **out, int *nc)   /* caller holds g_lock */
+{
+    for (int k = 0; k < MAXPEND; k++) {
+        if (g_pend[k].irp && g_pend[k].serial == serial &&
+            IoSetCancelRoutine(g_pend[k].irp, NULL)) {
+            out[(*nc)++] = g_pend[k].irp;
+            g_pend[k].irp = NULL;
+            g_pend[k].serial = 0;
+        }
+    }
+}
+
+static void unplug_slot(int i, IRP **canc, int *nc)   /* caller holds g_lock */
 {
     struct plh_pad_evt e = { PLH_PAD_EVT_UNPLUG, (ULONG)i, 0, 0, 0, 0, 0, 0, 0 };
+    ULONG serial = g_t[i].serial;
     g_t[i].used = 0;
+    g_t[i].serial = 0;
+    g_t[i].owner = NULL;
     push(&e);
+    collect_pend_serial(serial, canc, nc);
 }
 
 static void cancel_pend(DEVICE_OBJECT *d, IRP *irp)
@@ -83,7 +102,8 @@ static void cancel_pend(DEVICE_OBJECT *d, IRP *irp)
     (void)d;
     IoReleaseCancelSpinLock(irp->CancelIrql);
     KeAcquireSpinLock(&g_lock, &irql);
-    for (int i = 0; i < MAXPEND; i++) if (g_pend[i] == irp) g_pend[i] = NULL;
+    for (int i = 0; i < MAXPEND; i++)
+        if (g_pend[i].irp == irp) { g_pend[i].irp = NULL; g_pend[i].serial = 0; }
     KeReleaseSpinLock(&g_lock, irql);
     irp->IoStatus.Status = STATUS_CANCELLED; irp->IoStatus.Information = 0;
     IoCompleteRequest(irp, IO_NO_INCREMENT);
@@ -95,23 +115,33 @@ static void complete(IRP *irp, NTSTATUS st, ULONG_PTR info)
     IoCompleteRequest(irp, IO_NO_INCREMENT);
 }
 
-static NTSTATUS bus_ioctl(IRP *irp, IO_STACK_LOCATION *s, ULONG code)
+static NTSTATUS bus_ioctl(IRP *irp, IO_STACK_LOCATION *s, ULONG code, ULONG_PTR *info)
 {
-    ULONG fn = (code >> 2) & 0xFFF, inl = s->Parameters.DeviceIoControl.InputBufferLength;
+    ULONG fn = (code >> 2) & 0xFFF;
+    ULONG inl = s->Parameters.DeviceIoControl.InputBufferLength;
+    ULONG outl = s->Parameters.DeviceIoControl.OutputBufferLength;
     ULONG *in = irp->AssociatedIrp.SystemBuffer;
     KIRQL irql;
     NTSTATUS st = STATUS_SUCCESS;
 
+    if ((code & 3) != METHOD_BUFFERED || (inl > 0 && !in) || (outl > 0 && !in))
+        return STATUS_INVALID_DEVICE_REQUEST;
+
     if (fn == VIGEM_FN_VERSION) { logf_("version in=%lu v=%lx %lu %lu\n", inl, inl >= 8 ? in[1] : 0, 0, 0); return st; }
     if (fn == VIGEM_FN_READY) return st;
     if (fn == VIGEM_FN_PLUGIN || fn == VIGEM_FN_UNPLUG) {
+        IRP *canc[MAXPEND];
+        int nc = 0;
         int i;
         if (inl < 8) return STATUS_INVALID_PARAMETER;
+        if (fn == VIGEM_FN_PLUGIN && (inl < 16 || in[2] != VIGEM_X360_WIRED)) {
+            logf_("plugin type=%lu\n", inl >= 16 ? in[2] : 99, 0, 0, 0);
+            return STATUS_NOT_SUPPORTED;
+        }
         KeAcquireSpinLock(&g_lock, &irql);
         i = find(in[1]);
         if (fn == VIGEM_FN_PLUGIN) {
-            if (inl < 16 || in[2] != VIGEM_X360_WIRED) { st = STATUS_NOT_SUPPORTED; logf_("plugin type=%lu\n", inl >= 16 ? in[2] : 99, 0, 0, 0); }
-            else if (i >= 0) st = STATUS_INVALID_PARAMETER;
+            if (i >= 0) st = STATUS_INVALID_PARAMETER;
             else {
                 for (i = 0; i < PLH_PAD_SLOTS && g_t[i].used; i++) ;
                 if (i == PLH_PAD_SLOTS) st = STATUS_INSUFFICIENT_RESOURCES;
@@ -121,18 +151,25 @@ static NTSTATUS bus_ioctl(IRP *irp, IO_STACK_LOCATION *s, ULONG code)
                     push(&e);
                 }
             }
-        } else if (i >= 0) unplug_slot(i);
-        else st = STATUS_DEVICE_DOES_NOT_EXIST;
+        } else if (i < 0) {
+            st = STATUS_DEVICE_DOES_NOT_EXIST;
+        } else if (g_t[i].owner != s->FileObject) {
+            st = STATUS_ACCESS_DENIED;
+        } else {
+            unplug_slot(i, canc, &nc);
+        }
         KeReleaseSpinLock(&g_lock, irql);
+        while (nc) complete(canc[--nc], STATUS_CANCELLED, 0);
         return st;
     }
-    /* XUSB range or unknown: XUSB report submit (20 bytes, Size == 20) ... */
+    /* XUSB report submit (20 bytes, Size == 20) ... */
     if (inl == XUSB_SUBMIT_LEN && in[0] == XUSB_SUBMIT_LEN) {
         struct plh_pad_evt e; int i;
         const uint8_t *r = (const uint8_t *)&in[2];
         KeAcquireSpinLock(&g_lock, &irql);
         i = find(in[1]);
         if (i < 0) st = STATUS_DEVICE_DOES_NOT_EXIST;
+        else if (g_t[i].owner != s->FileObject) st = STATUS_ACCESS_DENIED;
         else {
             e.type = PLH_PAD_EVT_REPORT; e.slot = (ULONG)i;
             e.buttons = *(const uint16_t *)r; e.lt = r[2]; e.rt = r[3];
@@ -143,22 +180,60 @@ static NTSTATUS bus_ioctl(IRP *irp, IO_STACK_LOCATION *s, ULONG code)
         KeReleaseSpinLock(&g_lock, irql);
         return st;
     }
-    /* ... otherwise a request that waits for host-to-device data (rumble / LED): keep it pending. */
-    if (fn >= VIGEM_FN_XUSB_BASE && s->Parameters.DeviceIoControl.OutputBufferLength > 0) {
-        int slot = -1;
-        logf_("pending ioctl %lx in=%lu out=%lu\n", code, inl, s->Parameters.DeviceIoControl.OutputBufferLength, 0);
+    /* IOCTL_XUSB_GET_USER_INDEX: complete synchronously with 12-byte {Size, SerialNo, UserIndex}. */
+    if (fn == VIGEM_FN_XUSB_USER_INDEX) {
+        if (inl < 8) return STATUS_INVALID_PARAMETER;
+        if (outl < 12) return STATUS_BUFFER_TOO_SMALL;
+        ULONG serial = in[1];
         KeAcquireSpinLock(&g_lock, &irql);
-        for (int k = 0; k < MAXPEND; k++) if (!g_pend[k]) { slot = k; break; }
-        if (slot >= 0) {
-            g_pend[slot] = irp;
-            IoMarkIrpPending(irp);
-            IoSetCancelRoutine(irp, cancel_pend);
-            if (irp->Cancel && IoSetCancelRoutine(irp, NULL)) { g_pend[slot] = NULL; KeReleaseSpinLock(&g_lock, irql); return STATUS_CANCELLED; }
+        int i = find(serial);
+        if (i < 0) st = STATUS_DEVICE_DOES_NOT_EXIST;
+        else if (g_t[i].owner != s->FileObject) st = STATUS_ACCESS_DENIED;
+        else {
+            in[0] = 12;
+            in[1] = serial;
+            in[2] = (ULONG)i;
+            *info = 12;
         }
         KeReleaseSpinLock(&g_lock, irql);
-        return slot >= 0 ? STATUS_PENDING : STATUS_INSUFFICIENT_RESOURCES;
+        return st;
     }
-    logf_("unhandled ioctl %lx in=%lu out=%lu\n", code, inl, s->Parameters.DeviceIoControl.OutputBufferLength, 0);
+    /* IOCTL_XUSB_REQUEST_NOTIFICATION: waits for host-to-device data (rumble / LED), kept pending. */
+    if (fn == VIGEM_FN_XUSB_NOTIFY) {
+        if (inl < 8 || outl == 0) return STATUS_INVALID_PARAMETER;
+        ULONG serial = in[1];
+        int slot = -1;
+        logf_("pending ioctl %lx in=%lu out=%lu\n", code, inl, outl, 0);
+        KeAcquireSpinLock(&g_lock, &irql);
+        int ti = find(serial);
+        if (ti < 0) {
+            KeReleaseSpinLock(&g_lock, irql);
+            return STATUS_DEVICE_DOES_NOT_EXIST;
+        }
+        if (g_t[ti].owner != s->FileObject) {
+            KeReleaseSpinLock(&g_lock, irql);
+            return STATUS_ACCESS_DENIED;
+        }
+        for (int k = 0; k < MAXPEND; k++) if (!g_pend[k].irp) { slot = k; break; }
+        if (slot < 0) {
+            KeReleaseSpinLock(&g_lock, irql);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        g_pend[slot].irp = irp;
+        g_pend[slot].serial = serial;
+        IoMarkIrpPending(irp);
+        IoSetCancelRoutine(irp, cancel_pend);
+        if (irp->Cancel && IoSetCancelRoutine(irp, NULL)) {
+            g_pend[slot].irp = NULL;
+            g_pend[slot].serial = 0;
+            KeReleaseSpinLock(&g_lock, irql);
+            complete(irp, STATUS_CANCELLED, 0);
+            return STATUS_PENDING;
+        }
+        KeReleaseSpinLock(&g_lock, irql);
+        return STATUS_PENDING;
+    }
+    logf_("unhandled ioctl %lx in=%lu out=%lu\n", code, inl, outl, 0);
     return STATUS_SUCCESS;
 }
 
@@ -176,12 +251,13 @@ static NTSTATUS dispatch(DEVICE_OBJECT *dev, IRP *irp)
         if (code == IOCTL_PLH_PAD_GET_EVENTS) {
             ULONG max = s->Parameters.DeviceIoControl.OutputBufferLength / sizeof(struct plh_pad_evt), n = 0;
             struct plh_pad_evt *out = irp->AssociatedIrp.SystemBuffer;
+            if (max > 0 && !out) { st = STATUS_INVALID_DEVICE_REQUEST; break; }
             KeAcquireSpinLock(&g_lock, &irql);
             while (n < max && g_qn) { out[n++] = g_q[g_qh]; g_qh = (g_qh + 1) % EVQ; g_qn--; }
             KeReleaseSpinLock(&g_lock, irql);
             info = n * sizeof(struct plh_pad_evt);
         } else if (((code >> 16) & 0xFFFF) == VIGEM_DEVTYPE) {
-            st = bus_ioctl(irp, s, code);
+            st = bus_ioctl(irp, s, code, &info);
             if (st == STATUS_PENDING) return st;
         } else st = STATUS_INVALID_DEVICE_REQUEST;
         break;
@@ -190,10 +266,15 @@ static NTSTATUS dispatch(DEVICE_OBJECT *dev, IRP *irp)
     case IRP_MJ_CLOSE: {
         IRP *c[MAXPEND]; int nc = 0;
         KeAcquireSpinLock(&g_lock, &irql);
-        for (int i = 0; i < PLH_PAD_SLOTS; i++) if (g_t[i].used && g_t[i].owner == s->FileObject) unplug_slot(i);
+        for (int i = 0; i < PLH_PAD_SLOTS; i++)
+            if (g_t[i].used && g_t[i].owner == s->FileObject) unplug_slot(i, c, &nc);
         for (int k = 0; k < MAXPEND; k++)
-            if (g_pend[k] && IoGetCurrentIrpStackLocation(g_pend[k])->FileObject == s->FileObject &&
-                IoSetCancelRoutine(g_pend[k], NULL)) { c[nc++] = g_pend[k]; g_pend[k] = NULL; }
+            if (g_pend[k].irp && IoGetCurrentIrpStackLocation(g_pend[k].irp)->FileObject == s->FileObject &&
+                IoSetCancelRoutine(g_pend[k].irp, NULL)) {
+                c[nc++] = g_pend[k].irp;
+                g_pend[k].irp = NULL;
+                g_pend[k].serial = 0;
+            }
         KeReleaseSpinLock(&g_lock, irql);
         while (nc) complete(c[--nc], STATUS_CANCELLED, 0);
         break;
@@ -206,7 +287,22 @@ static NTSTATUS dispatch(DEVICE_OBJECT *dev, IRP *irp)
 
 static void unload(DRIVER_OBJECT *drv)
 {
+    IRP *c[MAXPEND];
+    int nc = 0;
+    KIRQL irql;
     UNICODE_STRING l1, l2;
+
+    KeAcquireSpinLock(&g_lock, &irql);
+    for (int k = 0; k < MAXPEND; k++) {
+        if (g_pend[k].irp && IoSetCancelRoutine(g_pend[k].irp, NULL)) {
+            c[nc++] = g_pend[k].irp;
+            g_pend[k].irp = NULL;
+            g_pend[k].serial = 0;
+        }
+    }
+    KeReleaseSpinLock(&g_lock, irql);
+    while (nc) complete(c[--nc], STATUS_CANCELLED, 0);
+
     RtlInitUnicodeString(&l1, LINK_BUS); RtlInitUnicodeString(&l2, LINK_PRIV);
     IoDeleteSymbolicLink(&l1); IoDeleteSymbolicLink(&l2);
     IoDeleteDevice(drv->DeviceObject);
@@ -222,7 +318,15 @@ NTSTATUS WINAPI DriverEntry(DRIVER_OBJECT *drv, UNICODE_STRING *reg)
     RtlInitUnicodeString(&l1, LINK_BUS); RtlInitUnicodeString(&l2, LINK_PRIV);
     st = IoCreateDevice(drv, 0, &dev, FILE_DEVICE_BUS_EXTENDER, FILE_DEVICE_SECURE_OPEN, FALSE, &g_dev);
     if (st < 0) return st;
-    if ((st = IoCreateSymbolicLink(&l1, &dev)) < 0 || (st = IoCreateSymbolicLink(&l2, &dev)) < 0) { IoDeleteDevice(g_dev); return st; }
+    if ((st = IoCreateSymbolicLink(&l1, &dev)) < 0) {
+        IoDeleteDevice(g_dev);
+        return st;
+    }
+    if ((st = IoCreateSymbolicLink(&l2, &dev)) < 0) {
+        IoDeleteSymbolicLink(&l1);
+        IoDeleteDevice(g_dev);
+        return st;
+    }
     for (int i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++) drv->MajorFunction[i] = dispatch;
     drv->DriverUnload = unload;
     g_dev->Flags |= DO_BUFFERED_IO;
