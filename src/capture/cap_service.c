@@ -448,8 +448,13 @@ static void failover_tick(void *data)
             }
         }
     }
-    /* 3. No matching real output: if PLH_VIRTUAL_DISPLAY_AUTO is on, fail over onto a matching virtual output */
-    if (!pick && cap_vout_auto_enabled()) {
+    /* 3. All real outputs are off: if PLH_VIRTUAL_DISPLAY_AUTO is on, fail over onto a matching virtual output */
+    int real_count = 0;
+    for (int i = 0; i < n; i++) {
+        if (!(outs[i].flags & PLH_CAP_OUTPUT_VIRTUAL))
+            real_count++;
+    }
+    if (!pick && real_count == 0 && cap_vout_auto_enabled()) {
         int vr = cap_vout_stream_acquire(s, s->width, s->height);
         if (vr == PLH_OK || vr == PLH_E_AGAIN)
             s->failover_vout = 1;
