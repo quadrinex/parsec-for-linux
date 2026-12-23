@@ -8,6 +8,7 @@ keys it is asked to change and keeps every other line (comments, other variables
 
 No Qt here: it must import without a display.
 """
+import fcntl
 import os
 import re
 import tempfile
@@ -43,7 +44,11 @@ def valid_mode(text):
     w, h = int(m.group(1)), int(m.group(2))
     return 320 <= w <= 4096 and 200 <= h <= 2304 and w % 2 == 0 and h % 2 == 0
 
-_LINE = re.compile(r'^:\s+"\$\{(\w+):=(.*)\}"\s*$')
+
+_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_UNSAFE_VAL_RE = re.compile(r'[\r\n\x00"}$`\\]')
+_LINE = re.compile(r'^:\s+"\$\{([A-Za-z_][A-Za-z0-9_]*):=(.*)\}"\s*$')
+_EXPORT = re.compile(r'^export\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s|$)')
 _HEADER = (
     "# shellcheck shell=bash\n"
     "# Written by the settings window (bin/parsec-linux-host config) — bridge configuration.\n"
@@ -56,7 +61,8 @@ def data_dir():
     if os.environ.get("PLH_DATA_DIR"):
         return Path(os.environ["PLH_DATA_DIR"])
     if not os.access(RUNTIME, os.W_OK):
-        return Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "parsec-for-linux"
+        base = os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share")
+        return Path(base) / "parsec-for-linux"
     return RUNTIME
 
 
@@ -71,7 +77,10 @@ def traces_dir():
 
 
 def read(path=None):
-    """Returns {key: value} for every `: "${KEY:=value}"` line of the file ({} if missing)."""
+    """Returns {key: value} for every `: "${KEY:=value}"` line of the file ({} if missing).
+
+    Matches bash `: "${KEY:=value}"` first-wins semantics when duplicate keys exist.
+    """
     path = Path(path or config_path())
     out = {}
     try:
@@ -80,7 +89,7 @@ def read(path=None):
         return out
     for line in text.splitlines():
         m = _LINE.match(line)
-        if m:
+        if m and m.group(1) not in out:
             out[m.group(1)] = m.group(2)
     return out
 
@@ -94,31 +103,57 @@ def effective(path=None):
 
 
 def write(updates, path=None):
-    """Sets the given keys in the file, creating it if needed. Atomic. Returns the path."""
+    """Sets the given keys in the file, creating it if needed. Atomic and locked. Returns the path."""
     path = Path(path or config_path())
     for k, v in updates.items():
-        if not re.fullmatch(r"\w+", k) or re.search(r'[\n"}$`\\]', str(v)):
+        if not isinstance(k, str) or not _KEY_RE.fullmatch(k) or _UNSAFE_VAL_RE.search(str(v)):
             raise ValueError(f"unsafe setting {k!r}")
         if k in CHOICES and not valid_mode(v):
             raise ValueError(f"invalid value for {k}: {v!r}")
-    try:
-        lines = path.read_text().splitlines()
-    except OSError:
-        lines = _HEADER.splitlines()
-    todo = dict(updates)
-    for i, line in enumerate(lines):
-        m = _LINE.match(line)
-        if m and m.group(1) in todo:
-            lines[i] = f': "${{{m.group(1)}:={todo.pop(m.group(1))}}}"'
-    for k, v in todo.items():
-        lines += [f': "${{{k}:={v}}}"', f"export {k}"]
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".config.env.")
-    try:
-        with os.fdopen(fd, "w") as f:
-            f.write("\n".join(lines) + "\n")
-        os.replace(tmp, path)
-    except BaseException:
-        os.unlink(tmp)
-        raise
+    lock_path = path.parent / f".{path.name}.lock"
+    with open(lock_path, "a+") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            try:
+                lines = path.read_text().splitlines()
+            except OSError:
+                lines = _HEADER.splitlines()
+            exported = set()
+            for line in lines:
+                em = _EXPORT.match(line)
+                if em:
+                    exported.add(em.group(1))
+            todo = {k: str(v) for k, v in updates.items()}
+            seen = set()
+            new_lines = []
+            for line in lines:
+                m = _LINE.match(line)
+                if m and m.group(1) in updates:
+                    key = m.group(1)
+                    if key in todo:
+                        new_lines.append(f': "${{{key}:={todo.pop(key)}}}"')
+                        seen.add(key)
+                    # Drop duplicate `: "${KEY:=...}"` lines for updated keys so first-wins stays consistent.
+                    continue
+                new_lines.append(line)
+            for k in seen:
+                if k not in exported:
+                    new_lines.append(f"export {k}")
+                    exported.add(k)
+            for k, v in todo.items():
+                new_lines.append(f': "${{{k}:={v}}}"')
+                if k not in exported:
+                    new_lines.append(f"export {k}")
+                    exported.add(k)
+            fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".config.env.")
+            try:
+                with os.fdopen(fd, "w") as f:
+                    f.write("\n".join(new_lines) + "\n")
+                os.replace(tmp, path)
+            except BaseException:
+                os.unlink(tmp)
+                raise
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
     return path

@@ -11,16 +11,22 @@
 #   plh_stray_bridges             prints the PIDs of plh-bridge processes that use the host directory without
 #                                 being the recorded host bridge (started without --runtime-dir/PLH_BRIDGE_DIR)
 
-plh_bridge_pidfile() { echo "${XDG_RUNTIME_DIR:-/tmp}/plh-bridge-host.pid"; }
+plh_bridge_pidfile() { echo "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/plh-bridge-host.pid"; }
 
 # 0 if PID is a plh-bridge on the host directory (no private --runtime-dir, no PLH_BRIDGE_DIR)
 _plh_is_host_style_bridge() {
-    local pid=$1 comm args
+    local pid=$1 comm arg first=1
     [ -r "/proc/$pid/comm" ] || return 1
     read -r comm < "/proc/$pid/comm" 2>/dev/null || return 1
     [ "$comm" = plh-bridge ] || return 1
-    args=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null) || return 1
-    case " $args " in *" --runtime-dir"*|*" -r "*) return 1 ;; esac
+    [ -r "/proc/$pid/cmdline" ] || return 1
+    while IFS= read -r -d '' arg; do
+        if [ "$first" = 1 ]; then first=0; continue; fi
+        case "$arg" in
+            --) break ;;
+            --runtime-dir|--runtime-dir=*|-r|-r*|-[vh]*r*) return 1 ;;
+        esac
+    done < "/proc/$pid/cmdline"
     tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -q '^PLH_BRIDGE_DIR=.' && return 1
     return 0
 }
@@ -37,21 +43,28 @@ plh_host_bridge_pid() {
 plh_host_bridge_record() { echo "$1" > "$(plh_bridge_pidfile)"; }
 
 plh_stray_bridges() {
-    local d pid host; host=$(plh_host_bridge_pid 2>/dev/null || true)
+    local d pid host uid
+    uid=$(id -u)
+    host=$(plh_host_bridge_pid 2>/dev/null || true)
     for d in /proc/[0-9]*; do
         pid=${d#/proc/}
         [ "$pid" = "$host" ] && continue
-        [ "$(stat -c %u "$d" 2>/dev/null)" = "$(id -u)" ] || continue
+        [ "$(stat -c %u "$d" 2>/dev/null)" = "$uid" ] || continue
         _plh_is_host_style_bridge "$pid" && echo "$pid"
     done
     return 0
 }
 
 plh_host_bridge_stop() {
-    local pid i; pid=$(plh_host_bridge_pid) || return 0
+    local pid i f
+    f=$(plh_bridge_pidfile)
+    if ! pid=$(plh_host_bridge_pid); then
+        rm -f "$f"
+        return 0
+    fi
     kill "$pid" 2>/dev/null || true
     for i in 1 2 3 4 5 6; do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
     kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null
-    rm -f "$(plh_bridge_pidfile)"
+    rm -f "$f"
     return 0
 }

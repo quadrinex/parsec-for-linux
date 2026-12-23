@@ -31,22 +31,25 @@ GENERIC_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128
 """
 
 
+def xdg_data_home():
+    return Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share"))
+
+
 def data_dir():
     runtime = ROOT / "runtime"
     if os.environ.get("PLH_DATA_DIR"):
         return Path(os.environ["PLH_DATA_DIR"])
     if not os.access(runtime, os.W_OK):
-        return Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "parsec-for-linux"
+        return xdg_data_home() / "parsec-for-linux"
     return runtime
 
 
 def default_exe():
-    user = os.environ.get("USER", "")
     for base in (data_dir() / "prefix", ROOT / "runtime/prefix"):
         p = base / "drive_c/Program Files/Parsec/parsecd.exe"
         if p.is_file():
             return p
-    return data_dir() / "prefix/drive_c/Program Files/Parsec/parsecd.exe" if user else None
+    return data_dir() / "prefix/drive_c/Program Files/Parsec/parsecd.exe"
 
 
 # ---- PE resource reading -------------------------------------------------------------------
@@ -54,7 +57,7 @@ def default_exe():
 def pe_icons(path):
     """Returns the best icon group of a PE file as a list of (width, height, bitcount, bytes)."""
     d = Path(path).read_bytes()
-    if d[:2] != b"MZ":
+    if len(d) < 0x40 or d[:2] != b"MZ":
         raise ValueError("not a PE file")
     pe = struct.unpack_from("<I", d, 0x3C)[0]
     if d[pe:pe + 4] != b"PE\0\0":
@@ -64,26 +67,35 @@ def pe_icons(path):
     opt = pe + 24
     magic, = struct.unpack_from("<H", d, opt)
     ddir = opt + (112 if magic == 0x20B else 96)
-    rsrc_rva, rsrc_size = struct.unpack_from("<II", d, ddir + 16)
+    rsrc_rva, _rsrc_size = struct.unpack_from("<II", d, ddir + 16)
     if not rsrc_rva:
         raise ValueError("no resources")
     secs = []
     for i in range(nsec):
         vsize, vaddr, rsize, raddr = struct.unpack_from("<IIII", d, opt + optsz + i * 40 + 8)
-        secs.append((vaddr, max(vsize, rsize), raddr))
+        secs.append((vaddr, vsize, rsize, raddr))
 
-    def off(rva):
-        for va, sz, ra in secs:
-            if va <= rva < va + sz:
-                return ra + rva - va
+    def off(rva, size=1):
+        for va, _vsz, rsz, ra in secs:
+            if va <= rva < va + rsz:
+                rel = rva - va
+                fo = ra + rel
+                if size < 0 or rel + size > rsz or fo + size > len(d):
+                    raise ValueError("RVA out of section bounds")
+                return fo
         raise ValueError("bad RVA")
 
-    base = off(rsrc_rva)
+    base = off(rsrc_rva, 16)
 
     def entries(o):
+        if o < 0 or o + 16 > len(d):
+            raise ValueError("resource directory out of bounds")
         named, ids = struct.unpack_from("<HH", d, o + 12)
+        total = named + ids
+        if o + 16 + total * 8 > len(d):
+            raise ValueError("resource entries out of bounds")
         out = []
-        for i in range(named + ids):
+        for i in range(total):
             nid, tgt = struct.unpack_from("<II", d, o + 16 + i * 8)
             out.append((nid, tgt))
         return out
@@ -94,7 +106,7 @@ def pe_icons(path):
     def leaf(tgt):
         """Follows name and language levels down to the data of the first entry."""
         o = sub(tgt)
-        while True:
+        for _ in range(8):
             e = entries(o)
             if not e:
                 raise ValueError("empty resource directory")
@@ -103,7 +115,9 @@ def pe_icons(path):
                 o = sub(t)
                 continue
             rva, size = struct.unpack_from("<II", d, base + t)
-            return d[off(rva):off(rva) + size]
+            fo = off(rva, size)
+            return d[fo:fo + size]
+        raise ValueError("resource directory too deep")
 
     types = {nid: tgt for nid, tgt in entries(base) if not nid & 0x80000000}
     if 14 not in types or 3 not in types:
@@ -114,7 +128,10 @@ def pe_icons(path):
     for nid, tgt in entries(icon_dir):
         icons[nid] = leaf(tgt)
     # first RT_GROUP_ICON
-    grp = leaf(entries(sub(types[14]))[0][1])
+    grp_entries = entries(sub(types[14]))
+    if not grp_entries:
+        raise ValueError("empty icon group")
+    grp = leaf(grp_entries[0][1])
     _, _, count = struct.unpack_from("<HHH", grp, 0)
     out = []
     for i in range(count):
@@ -130,15 +147,21 @@ def png_chunk(tag, payload):
 
 def dib_to_png(dib):
     """32-bit BGRA DIB (as stored in .ico) to PNG bytes; None for other formats."""
+    if len(dib) < 40:
+        return None
     hdr, w, h2, _pl, bits, comp = struct.unpack_from("<IiiHHI", dib, 0)
-    if bits != 32 or comp != 0:
+    if hdr < 40 or w <= 0 or h2 <= 0 or h2 % 2 != 0 or bits != 32 or comp != 0:
         return None
     h = h2 // 2
-    rows = []
     stride = w * 4
+    if hdr + h * stride > len(dib):
+        return None
+    rows = []
     for y in range(h - 1, -1, -1):  # bottom-up
         row = dib[hdr + y * stride: hdr + (y + 1) * stride]
-        rgba = bytearray(len(row))
+        if len(row) != stride:
+            return None
+        rgba = bytearray(stride)
         rgba[0::4], rgba[1::4], rgba[2::4], rgba[3::4] = row[2::4], row[1::4], row[0::4], row[3::4]
         rows.append(b"\0" + bytes(rgba))
     ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
@@ -161,10 +184,13 @@ def pe_pngs(path):
 # ---- install / remove ----------------------------------------------------------------------
 
 def icon_files(dest):
+    hicolor = dest / "hicolor"
+    files = set(hicolor.glob(f"*/apps/{NAME}.*")) if hicolor.is_dir() else set()
     sizes = (16, 24, 32, 48, 64, 128, 256)
-    files = [dest / "hicolor" / f"{s}x{s}" / "apps" / f"{NAME}.png" for s in sizes]
-    files.append(dest / "hicolor" / "scalable" / "apps" / f"{NAME}.svg")
-    return files
+    for s in sizes:
+        files.add(hicolor / f"{s}x{s}" / "apps" / f"{NAME}.png")
+    files.add(hicolor / "scalable" / "apps" / f"{NAME}.svg")
+    return sorted(files)
 
 
 def main():
@@ -174,13 +200,19 @@ def main():
         return 2
     cmd = args[0]
     exe = default_exe()
-    dest = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "icons"
+    dest = xdg_data_home() / "icons"
     i = 1
     while i < len(args):
         if args[i] == "--exe":
+            if i + 1 >= len(args):
+                print("missing value for --exe", file=sys.stderr)
+                return 2
             exe = Path(args[i + 1])
             i += 2
         elif args[i] == "--dest":
+            if i + 1 >= len(args):
+                print("missing value for --dest", file=sys.stderr)
+                return 2
             dest = Path(args[i + 1])
             i += 2
         else:

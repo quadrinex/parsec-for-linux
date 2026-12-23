@@ -13,11 +13,11 @@
 #include <wchar.h>
 
 static const wchar_t *g_title, *g_button;
-static HWND g_found;
+static HWND g_found, g_found_fallback;
 
 static BOOL CALLBACK child_list(HWND h, LPARAM depth)
 {
-    wchar_t cls[128], txt[256];
+    wchar_t cls[128] = {0}, txt[256] = {0};
     GetClassNameW(h, cls, 128);
     GetWindowTextW(h, txt, 256);
     wprintf(L"%*s  child %p class=%ls text=\"%ls\" vis=%d en=%d\n", (int)depth, L"", (void *)h, cls, txt,
@@ -27,10 +27,9 @@ static BOOL CALLBACK child_list(HWND h, LPARAM depth)
 
 static BOOL CALLBACK top_list(HWND h, LPARAM l)
 {
-    (void)l;
-    wchar_t cls[128], txt[256];
+    wchar_t cls[128] = {0}, txt[256] = {0};
     DWORD pid = 0;
-    RECT r;
+    RECT r = {0};
     if (!l && !IsWindowVisible(h)) return TRUE;
     GetClassNameW(h, cls, 128);
     GetWindowTextW(h, txt, 256);
@@ -45,7 +44,7 @@ static BOOL CALLBACK top_list(HWND h, LPARAM l)
 static BOOL CALLBACK child_find(HWND h, LPARAM l)
 {
     (void)l;
-    wchar_t txt[256];
+    wchar_t txt[256] = {0};
     GetWindowTextW(h, txt, 256);
     if (wcsstr(txt, g_button) && IsWindowVisible(h)) { g_found = h; return FALSE; }
     return TRUE;
@@ -54,7 +53,7 @@ static BOOL CALLBACK child_find(HWND h, LPARAM l)
 static BOOL CALLBACK top_find(HWND h, LPARAM l)
 {
     (void)l;
-    wchar_t txt[256];
+    wchar_t txt[256] = {0};
     if (!IsWindowVisible(h)) return TRUE;
     GetWindowTextW(h, txt, 256);
     if (wcsstr(txt, g_title)) EnumChildWindows(h, child_find, 0);
@@ -64,8 +63,17 @@ static BOOL CALLBACK top_find(HWND h, LPARAM l)
 static BOOL CALLBACK top_show(HWND h, LPARAM l)
 {
     (void)l;
-    wchar_t txt[256];
-    if (GetWindowTextW(h, txt, 256) && !wcscmp(txt, g_title) && GetParent(h) == NULL) { g_found = h; return FALSE; }
+    wchar_t txt[256] = {0};
+    if (GetWindowTextW(h, txt, 256) && !wcscmp(txt, g_title) && GetParent(h) == NULL) {
+        DWORD style = (DWORD)GetWindowLongW(h, GWL_STYLE);
+        DWORD exstyle = (DWORD)GetWindowLongW(h, GWL_EXSTYLE);
+        BOOL is_main = GetWindow(h, GW_OWNER) == NULL
+                    && !(exstyle & WS_EX_TOOLWINDOW)
+                    && (style & (WS_OVERLAPPEDWINDOW | WS_VISIBLE));
+        if (IsWindowVisible(h) && is_main) { g_found = h; return FALSE; }
+        if (!g_found && is_main) g_found = h;
+        else if (!g_found_fallback) g_found_fallback = h;
+    }
     return TRUE;
 }
 
@@ -87,7 +95,9 @@ int wmain(int argc, wchar_t **argv)
     }
     if (argc >= 3 && !wcscmp(argv[1], L"hide")) {
         g_title = argv[2];
+        g_found = NULL; g_found_fallback = NULL;
         EnumWindows(top_show, 0);
+        if (!g_found) g_found = g_found_fallback;
         if (!g_found) return 1;
         ShowWindow(g_found, SW_HIDE);
         wprintf(L"hidden %p\n", (void *)g_found);
@@ -95,7 +105,9 @@ int wmain(int argc, wchar_t **argv)
     }
     if (argc >= 3 && !wcscmp(argv[1], L"show")) {
         g_title = argv[2];
+        g_found = NULL; g_found_fallback = NULL;
         EnumWindows(top_show, 0);
+        if (!g_found) g_found = g_found_fallback;
         if (!g_found) { fwprintf(stderr, L"window not found\n"); return 1; }
         ShowWindow(g_found, SW_SHOW);
         if (IsIconic(g_found)) ShowWindow(g_found, SW_RESTORE);

@@ -7,14 +7,14 @@ once the real output exists the patch steps aside. Absent key: no change.
 
 --- a/dlls/user32/sysparams.c
 +++ b/dlls/user32/sysparams.c
-@@ -612,6 +612,40 @@
+@@ -612,6 +612,45 @@
  }
  
  
 +/* Virtual display placeholder: HKLM\\Software\\Wine\\PlhVirtualDisplay, written by the dxgi proxy.
-+ * While Active is 0 the device DeviceName is answered as one attached monitor with one 60 Hz mode.
++ * While Active is 0 the device DeviceName is answered as one attached monitor with one mode.
 + * Absent key, Active=1 or a device Wine already knows: no change at all. */
-+struct plh_vd { WCHAR name[32]; LONG left, top, width, height; };
++struct plh_vd { WCHAR name[32]; LONG left, top, width, height; DWORD refresh; };
 +
 +static BOOL plh_vd_read( struct plh_vd *vd )
 +{
@@ -26,8 +26,9 @@ once the real output exists the patch steps aside. Absent key: no change.
 +
 +    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, L"Software\\Wine\\PlhVirtualDisplay", 0, KEY_READ, &key )) return FALSE;
 +    memset( vd, 0, sizeof(*vd) );
-+    size = sizeof(vd->name) - sizeof(WCHAR);
++    size = sizeof(vd->name);
 +    if (RegQueryValueExW( key, L"DeviceName", NULL, &type, (BYTE *)vd->name, &size ) || type != REG_SZ) vd->name[0] = 0;
++    else vd->name[ARRAY_SIZE(vd->name) - 1] = 0;
 +    size = sizeof(val);
 +    if (!RegQueryValueExW( key, L"Active", NULL, &type, (BYTE *)&val, &size ) && type == REG_DWORD) active = val;
 +    for (i = 0; i < 4; i++)
@@ -35,6 +36,10 @@ once the real output exists the patch steps aside. Absent key: no change.
 +        size = sizeof(val);
 +        if (!RegQueryValueExW( key, names[i], NULL, &type, (BYTE *)&val, &size ) && type == REG_DWORD) v[i] = val;
 +    }
++    vd->refresh = 60;
++    size = sizeof(val);
++    if (!RegQueryValueExW( key, L"RefreshHz", NULL, &type, (BYTE *)&val, &size ) && type == REG_DWORD && val > 0)
++        vd->refresh = val;
 +    RegCloseKey( key );
 +    vd->left = v[0]; vd->top = v[1]; vd->width = v[2]; vd->height = v[3];
 +    return !active && vd->name[0] && vd->width > 0 && vd->height > 0;
@@ -48,23 +53,28 @@ once the real output exists the patch steps aside. Absent key: no change.
  /***********************************************************************
   *             EnumDisplaySettingsExW (USER32.@)
   */
-@@ -619,8 +653,29 @@
+@@ -619,8 +658,34 @@
                                      DEVMODEW *dev_mode, DWORD flags )
  {
      UNICODE_STRING str;
 +    struct plh_vd vd;
++    WORD saved_size, clear_size;
 +
      RtlInitUnicodeString( &str, device );
 -    return NtUserEnumDisplaySettings( &str, mode, dev_mode, flags );
 +    if (NtUserEnumDisplaySettings( &str, mode, dev_mode, flags )) return TRUE;
++    if (!dev_mode) return FALSE;
 +    if (!plh_vd_match( device, &vd )) return FALSE;
 +    if (mode != 0 && mode != ENUM_CURRENT_SETTINGS && mode != ENUM_REGISTRY_SETTINGS) return FALSE;
-+    if (dev_mode->dmSize < FIELD_OFFSET(DEVMODEW, dmDisplayFrequency) + sizeof(DWORD)) return FALSE;
++    saved_size = dev_mode->dmSize;
++    if (saved_size < FIELD_OFFSET(DEVMODEW, dmDisplayFrequency) + sizeof(DWORD)) return FALSE;
++    clear_size = saved_size > sizeof(DEVMODEW) ? sizeof(DEVMODEW) : saved_size;
 +    memset( (char *)dev_mode + FIELD_OFFSET(DEVMODEW, dmSpecVersion), 0,
-+            dev_mode->dmSize - FIELD_OFFSET(DEVMODEW, dmSpecVersion) );
++            clear_size - FIELD_OFFSET(DEVMODEW, dmSpecVersion) );
 +    lstrcpynW( dev_mode->dmDeviceName, vd.name, CCHDEVICENAME );
 +    dev_mode->dmSpecVersion = 0x0401;
 +    dev_mode->dmDriverVersion = 0x0401;
++    dev_mode->dmSize = saved_size;
 +    dev_mode->dmFields = DM_POSITION | DM_DISPLAYORIENTATION | DM_BITSPERPEL | DM_PELSWIDTH |
 +                         DM_PELSHEIGHT | DM_DISPLAYFLAGS | DM_DISPLAYFREQUENCY;
 +    dev_mode->dmPosition.x = vd.left;
@@ -74,12 +84,12 @@ once the real output exists the patch steps aside. Absent key: no change.
 +    dev_mode->dmPelsWidth = vd.width;
 +    dev_mode->dmPelsHeight = vd.height;
 +    dev_mode->dmDisplayFlags = 0;
-+    dev_mode->dmDisplayFrequency = 60;
++    dev_mode->dmDisplayFrequency = vd.refresh;
 +    return TRUE;
  }
  
  static UINT get_ntuser_dpi_context( DPI_AWARENESS_CONTEXT context )
-@@ -990,7 +1045,50 @@
+@@ -994,7 +1059,52 @@
  {
      UNICODE_STRING str;
      RtlInitUnicodeString( &str, device );
@@ -92,11 +102,13 @@ once the real output exists the patch steps aside. Absent key: no change.
 +        BOOL adapter_list, known = FALSE;
 +        DWORD i;
 +
++        if (!info || info->cb < sizeof(DWORD)) return FALSE;
 +        if (!plh_vd_read( &vd )) return FALSE;
 +        adapter_list = !device || !device[0];
 +        if (adapter_list)
 +        {
 +            /* only the entry right after the last real adapter, and only if Wine does not list it */
++            if (NT_SUCCESS(NtUserEnumDisplayDevices( &str, index, &tmp, 0 ))) return FALSE;
 +            for (i = 0; i < index; i++)
 +            {
 +                if (!NT_SUCCESS(NtUserEnumDisplayDevices( &str, i, &tmp, 0 ))) return FALSE;

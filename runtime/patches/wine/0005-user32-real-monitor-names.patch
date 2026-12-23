@@ -5,7 +5,7 @@ run-parsec.sh writes the real names to the registry at each start.
 
 --- a/dlls/user32/sysparams.c
 +++ b/dlls/user32/sysparams.c
-@@ -966,6 +966,23 @@
+@@ -966,6 +966,27 @@
      return TRUE;
  }
  
@@ -13,23 +13,27 @@ run-parsec.sh writes the real names to the registry at each start.
 +static void set_monitor_name( LPCWSTR device, DISPLAY_DEVICEW *info )
 +{
 +    WCHAR name[ARRAY_SIZE(info->DeviceString)], value[32];
-+    DWORD size = sizeof(name) - sizeof(WCHAR), type;
++    DWORD size = sizeof(name), type;
 +    DEVMODEW mode = {.dmSize = sizeof(mode)};
 +    HKEY key;
 +
 +    if (!EnumDisplaySettingsExW( device, ENUM_CURRENT_SETTINGS, &mode, 0 )) return;
++    if (!(mode.dmFields & DM_POSITION)) return;
 +    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, L"Software\\Wine\\PlhMonitorNames", 0, KEY_READ, &key )) return;
 +    wsprintfW( value, L"%d,%d", mode.dmPosition.x, mode.dmPosition.y );
 +    memset( name, 0, sizeof(name) );
-+    if (!RegQueryValueExW( key, value, NULL, &type, (BYTE *)name, &size ) && type == REG_SZ && name[0])
-+        lstrcpynW( info->DeviceString, name, ARRAY_SIZE(info->DeviceString) );
++    if (!RegQueryValueExW( key, value, NULL, &type, (BYTE *)name, &size ) && type == REG_SZ)
++    {
++        name[ARRAY_SIZE(name) - 1] = 0;
++        if (name[0]) lstrcpynW( info->DeviceString, name, ARRAY_SIZE(info->DeviceString) );
++    }
 +    RegCloseKey( key );
 +}
 +
  /***********************************************************************
   *		EnumDisplayDevicesW (USER32.@)
   */
-@@ -973,7 +990,10 @@
+@@ -973,7 +994,10 @@
  {
      UNICODE_STRING str;
      RtlInitUnicodeString( &str, device );

@@ -61,7 +61,7 @@
  
 --- a/dlls/wtsapi32/wtsapi32.c
 +++ b/dlls/wtsapi32/wtsapi32.c
-@@ -632,6 +632,45 @@
+@@ -632,6 +632,49 @@
          return TRUE;
      }
  
@@ -74,7 +74,11 @@
 +        FILETIME ft;
 +        DWORD size;
 +
-+        if (!(info = calloc(1, sizeof(*info)))) return FALSE;
++        if (!(info = calloc(1, sizeof(*info))))
++        {
++            SetLastError(ERROR_OUTOFMEMORY);
++            return FALSE;
++        }
 +        info->Level = 1;
 +        l1 = &info->Data.WTSInfoExLevel1;
 +        if (!ProcessIdToSessionId(GetCurrentProcessId(), &l1->SessionId))
