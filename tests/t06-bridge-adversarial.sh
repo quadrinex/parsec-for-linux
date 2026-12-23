@@ -14,7 +14,8 @@ B="$REPO/build/bridge"
 rd="$TMPD/bridge-adv"; rm -rf "$rd"; mkdir -m 700 "$rd"
 ( ulimit -n 1024; exec "$B/plh-bridge" --runtime-dir "$rd" --capture-backend test ) >"$TMPD/bridge-adv.log" 2>&1 &
 bp=$!
-trap 'kill $bp 2>/dev/null; wait $bp 2>/dev/null' EXIT
+fp=""
+trap 'kill ${fp:-} ${bp:-} 2>/dev/null; wait ${fp:-} ${bp:-} 2>/dev/null' EXIT
 for _ in $(seq 50); do [ -S "$rd/bridge.sock" ] && [ -s "$rd/port" ] && break; sleep 0.1; done
 [ -s "$rd/port" ] || fail "private daemon not started : $(tail -3 "$TMPD/bridge-adv.log")"
 A="python3 $TESTS_DIR/tools/bridge_attack.py $rd"
@@ -28,13 +29,19 @@ fd0=$(ls /proc/$bp/fd | wc -l); info "daemon descriptors at rest : $fd0"
 $A flood 1100 12 >"$TMPD/flood.log" 2>&1 &
 fp=$!; sleep 4
 info "$(cat "$TMPD/flood.log")"
-nflood=$(sed -n 's/^flood: \([0-9]*\) idle unauthenticated.*/\1/p' "$TMPD/flood.log")
 grep -q '^flood: failed' "$TMPD/flood.log" && errs+=("the daemon stops accepting TCP connections after ~$(sed -n 's/.*failed at connection \([0-9]*\).*/\1/p' "$TMPD/flood.log") unauthenticated local connections (no limit or authentication timeout)")
-fdf=$(ls /proc/$bp/fd | wc -l)
-t0=$(awk '{print $14+$15}' /proc/$bp/stat); sleep 2; t1=$(awk '{print $14+$15}' /proc/$bp/stat)
-cpu=$(( (t1 - t0) * 100 / $(getconf CLK_TCK) / 2 ))
-info "during the attack: descriptors=$fdf, daemon CPU ≈ ${cpu} %"
-[ $cpu -lt 50 ] || errs+=("daemon at ${cpu} % CPU during the flood (accept loop on EMFILE?)")
+kill -0 "$bp" 2>/dev/null || fail "daemon died during flood"
+fdf=$(ls "/proc/$bp/fd" 2>/dev/null | wc -l)
+t0=$(awk '{print $14+$15}' "/proc/$bp/stat" 2>/dev/null || echo "")
+sleep 2
+t1=$(awk '{print $14+$15}' "/proc/$bp/stat" 2>/dev/null || echo "")
+if [ -n "$t0" ] && [ -n "$t1" ]; then
+  cpu=$(( (t1 - t0) * 100 / $(getconf CLK_TCK) / 2 ))
+  info "during the attack: descriptors=$fdf, daemon CPU ≈ ${cpu} %"
+  [ "$cpu" -lt 50 ] || errs+=("daemon at ${cpu} % CPU during the flood (accept loop on EMFILE?)")
+else
+  errs+=("daemon died while measuring CPU during flood")
+fi
 n=$(legit); info "legitimate client (TCP+token) during the attack: $n output(s) served"
 [ "${n:-0}" -ge 1 ] || errs+=("legitimate client refused during the flood by a local user (denial of service)")
 wait $fp

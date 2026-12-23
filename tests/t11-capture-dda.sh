@@ -14,12 +14,13 @@ need_intrusive "full-screen test pattern ~30 s"
 no_client_connected
 SECS=${PLH_CAPTURE_SECS:-10}
 out="$TMPD/dda"; rm -rf "$out"; mkdir -p "$out"
+out_win="Z:${out//\//\\}"
 # The harness starts and stops a private plh-bridge itself (KWin backend); the dxgi proxy finds it through PLH_BRIDGE_DIR.
 trap stop_bridge EXIT
 start_bridge "$TMPD/dda-rt" --capture-backend kwin
 python3 "$TESTS_DIR/tools/pattern.py" --seconds $((2 * SECS + 14)) >"$out/pattern.log" 2>&1 &
 mp=$!; sleep 3; "$TESTS_DIR/tools/kwin_raise.sh" plh-pattern
-PE_TIMEOUT=$((SECS + 60)) run_pe "$exe" "$SECS" 'Z:\tmp\plh-critique\dda' >"$out/dda.log" 2>"$out/dda.err"; rc=$?
+PE_TIMEOUT=$((SECS + 60)) run_pe "$exe" "$SECS" "$out_win" >"$out/dda.log" 2>"$out/dda.err"; rc=$?
 wait $mp
 sed 's/^/  # /' "$out/dda.log"
 [ $rc = 0 ] || fail_or_skip C4 "dda_capture.exe rc=$rc : $(tail -2 "$out/dda.err" | tr '\n' ' ')"
@@ -41,7 +42,7 @@ while read -r idx _wname conn rank; do
 done < <(echo "$map" | grep '^map ' | cut -d' ' -f2-)
 # D-011: 55 fps criterion on ONE duplicated output alone (2nd pass).
 mkdir -p "$out/one"
-PE_TIMEOUT=$((SECS + 60)) run_pe "$exe" "$SECS" 'Z:\tmp\plh-critique\dda\one' 0 >"$out/one.log" 2>"$out/one.err"
+PE_TIMEOUT=$((SECS + 60)) run_pe "$exe" "$SECS" "$out_win\\one" 0 >"$out/one.log" 2>"$out/one.err"
 fps1=$(sed -n 's/^frames idx=0 .*fps=\([0-9.]*\).*/\1/p' "$out/one.log")
 info "1 stream (output 0) : ${fps1:-0} fps"
 awk -v f="${fps1:-0}" 'BEGIN{exit !(f>=55)}' || errs+=("1 stream: ${fps1:-0} fps < 55")

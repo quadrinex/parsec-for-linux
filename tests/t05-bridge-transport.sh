@@ -11,6 +11,14 @@ srv="$BUILD/native/xport_srv"; [ -x "$srv" ] || fail "xport_srv not built"
 exe=$(pe_bin xport_probe) || exit $?
 need_prefix
 d="$TMPD/xport"; rm -rf "$d"; mkdir -p "$d"
+sp=""; up=""
+cleanup() {
+  kill ${sp:-} ${up:-} 2>/dev/null || true
+  wait ${sp:-} ${up:-} 2>/dev/null || true
+  if [ -s "$d/shm" ]; then rm -f "/dev/shm/$(cat "$d/shm")" 2>/dev/null || true; fi
+  rm -f "$d/u.sock"
+}
+trap cleanup EXIT
 "$srv" "$d" >"$d/srv.log" 2>&1 &
 sp=$!
 for _ in $(seq 50); do [ -s "$d/port" ] && [ -s "$d/shm" ] && break; sleep 0.1; done

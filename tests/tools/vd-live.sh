@@ -4,7 +4,7 @@
 # Locks: /tmp/plh-vout.lock then /tmp/plh-host.lock (flock -o). Refuses to run with a client connected.
 # Prints "ok"/"not ok" TAP-ish lines; exit 0 only if all pass, 77 if it cannot run, 1 otherwise.
 R=$(cd "$(dirname "$0")/../.." && pwd); cd "$R" || exit 2
-T=/tmp/plh-critique/vdlive; mkdir -p "$T"
+T="${XDG_RUNTIME_DIR:-/tmp}/plh-critique-$(id -u)/vdlive"; mkdir -p "$T" && chmod 700 "$(dirname "$T")" "$T"
 n=0; fails=0
 ok()  { n=$((n+1)); echo "ok $n - $*"; }
 nok() { n=$((n+1)); fails=$((fails+1)); echo "not ok $n - $*"; }

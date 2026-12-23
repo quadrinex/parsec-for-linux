@@ -5,7 +5,9 @@
 set -u
 cd "$(dirname "$0")"
 mapfile -t TESTS < <(if [ $# -gt 0 ]; then printf '%s\n' "$@"; else ls t[0-9][0-9]-*.sh; fi)
-LOGDIR=/tmp/plh-critique/logs; mkdir -p "$LOGDIR"
+TMPD="${XDG_RUNTIME_DIR:-/tmp}/plh-critique-$(id -u)"
+mkdir -p "$TMPD" && chmod 700 "$TMPD"
+LOGDIR="$TMPD/logs"; mkdir -p "$LOGDIR"
 echo "TAP version 13"
 echo "1..${#TESTS[@]}"
 n=0; np=0; nf=0; ns=0; fails=(); skips=()

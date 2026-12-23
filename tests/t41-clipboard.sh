@@ -14,13 +14,14 @@ saved=$($K getClipboardContents)
 need_cmd x86_64-w64-mingw32-gcc
 no_client_connected
 cs="$TMPD/plh-clipsync.exe"
-x86_64-w64-mingw32-gcc -std=c11 -include string.h -o "$cs" "$REPO/src/clipboard/plh-clipsync.c" || fail "compiling plh-clipsync.c"
+x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -o "$cs" "$REPO/src/clipboard/plh-clipsync.c" -luser32 || fail "compiling plh-clipsync.c"
 # private directory: never touches the host's gateway if it is running
-prv="$TMPD/xdg-rt"; rm -rf "$prv"; mkdir -m 700 -p "$prv"; cd_dir="$prv/plh-bridge/clip"
+prv="$TMPD/clip-test"; rm -rf "$prv"; mkdir -m 700 -p "$prv"; cd_dir="$prv/clip"
 wine_env
-restore() { kill $p1 $p2 2>/dev/null; pkill -f "plh-clipsync.exe .*--seconds" 2>/dev/null; wait $p1 $p2 2>/dev/null; $K setClipboardContents "$saved" >/dev/null 2>&1; rm -rf "$prv"; }
+p1=""; p2=""; wp=""
+restore() { kill ${p1:-} ${p2:-} ${wp:-} 2>/dev/null; pkill -f "plh-clipsync.exe .*--seconds" 2>/dev/null; wait ${p1:-} ${p2:-} ${wp:-} 2>/dev/null; $K setClipboardContents "$saved" >/dev/null 2>&1; rm -rf "$prv"; }
 trap restore EXIT
-XDG_RUNTIME_DIR="$prv" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}" "$REPO/src/clipboard/plh-clipd.sh" 40 >/dev/null 2>&1 & p2=$!
+PLH_CLIP_DIR="$cd_dir" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}" "$REPO/src/clipboard/plh-clipd.sh" 40 >/dev/null 2>&1 & p2=$!
 timeout 45 "$WINE" "$cs" "$cd_dir" --seconds 40 >/dev/null 2>&1 & p1=$!
 sleep 4
 errs=()

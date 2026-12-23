@@ -6,7 +6,7 @@
 # Same technique as src/input/tests/kwin-cursor-pos.sh (ephemeral KWin script + journal),
 # rewritten here so the test does not depend on the code it judges.
 set -eu
-d=/tmp/plh-critique/kwin; mkdir -p "$d"
+d="${XDG_RUNTIME_DIR:-/tmp}/plh-critique-$(id -u)/kwin"; mkdir -p "$d" && chmod 700 "$(dirname "$d")" "$d"
 K() { qdbus6 org.kde.KWin "$@"; }
 case "$1" in
 pos)

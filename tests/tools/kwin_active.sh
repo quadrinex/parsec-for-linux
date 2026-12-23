@@ -1,7 +1,7 @@
 #!/bin/bash
 # kwin_active.sh -> caption of the ACTIVE KWin window (KWin script + journal). Empty if unknown.
 set -u
-d=/tmp/plh-critique; mkdir -p $d; tag="PLHACT$$_$RANDOM"; name="plhact$$"
+d="${XDG_RUNTIME_DIR:-/tmp}/plh-critique-$(id -u)"; mkdir -p "$d" && chmod 700 "$d"; tag="PLHACT$$_$RANDOM"; name="plhact$$"
 printf 'print("%s " + (workspace.activeWindow ? workspace.activeWindow.caption : "") + " END");\n' "$tag" > $d/act-$$.js
 since=$(date '+%Y-%m-%d %H:%M:%S')
 id=$(qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript $d/act-$$.js "$name")

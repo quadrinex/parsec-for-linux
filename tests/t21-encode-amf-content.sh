@@ -9,6 +9,7 @@ need_prefix
 dll="$REPO/build/encode/amf/amfrt64.dll"; [ -f "$dll" ] || fail_or_skip N3 "amfrt64.dll not built (make -C src/encode amf)"
 cmp -s "$dll" "$PREFIX_DIR/drive_c/windows/system32/amfrt64.dll" || info "prefix amfrt64.dll ≠ build (rerun install-amf.sh?)"
 out="$TMPD/amf"; rm -rf "$out"; mkdir -p "$out"
+out_win="Z:${out//\//\\}"
 # Private bridge started/stopped by the test (the AMF client finds it through PLH_BRIDGE_DIR; test backend, no real capture).
 trap stop_bridge EXIT
 start_bridge "$TMPD/amf-rt" --capture-backend test
@@ -20,7 +21,7 @@ errs=()
 N=60
 for codec in avc hevc; do
   f="$out/$codec.bin"
-  (cd "$out" && PE_TIMEOUT=120 run_pe "$exe" "$codec" "Z:\\tmp\\plh-critique\\amf\\$codec.bin" $N) >"$out/$codec.log" 2>&1; rc=$?
+  (cd "$out" && PE_TIMEOUT=120 run_pe "$exe" "$codec" "$out_win\\$codec.bin" $N) >"$out/$codec.log" 2>&1; rc=$?
   sed "s/^/  # [$codec] /" "$out/$codec.log" | grep -E "init=|lat_ms|RESULT|fail="
   [ $rc = 0 ] || { errs+=("$codec : client rc=$rc"); continue; }
   g=$(ffprobe -v error -select_streams v -show_frames -show_entries frame=width,height,key_frame,pict_type -of csv "$f" 2>/dev/null |
@@ -51,7 +52,7 @@ P
 done
 # Bridge absent: empty directory -> clean error, no hang or crash
 mkdir -p "$out/nobridge"
-(cd "$out" && PLH_BRIDGE_DIR="$out/nobridge" PE_TIMEOUT=60 run_pe "$exe" avc "Z:\\tmp\\plh-critique\\amf\\nb.bin" 5) >"$out/nb.log" 2>&1; rc=$?
+(cd "$out" && PLH_BRIDGE_DIR="$out/nobridge" PE_TIMEOUT=60 run_pe "$exe" avc "$out_win\\nb.bin" 5) >"$out/nb.log" 2>&1; rc=$?
 info "bridge absent: rc=$rc $(tr '\n' ' ' <"$out/nb.log" | cut -c1-150)"
 case $rc in 3) ;; 124) errs+=("bridge absent: hang (timeout)");; 0) errs+=("bridge absent: unexpected success");; *) errs+=("bridge absent: rc=$rc (crash?)");; esac
 if [ ${#errs[@]} -gt 0 ]; then printf '  # - %s\n' "${errs[@]}"; fail_or_skip N3 "${#errs[@]} discrepancy(ies) : ${errs[0]}"; fi

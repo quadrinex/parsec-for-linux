@@ -11,8 +11,8 @@ BUILD="$REPO/build/tests"
 # Prefix: PLH_PREFIX (throwaway, exploration), else the one from runtime/env.sh (WINEPREFIX, PLH_DATA_DIR), else runtime/prefix.
 _envpfx() { [ -f "$REPO/runtime/env.sh" ] && ( . "$REPO/runtime/env.sh" >/dev/null 2>&1; printf %s "${WINEPREFIX:-}" ); }
 PREFIX_DIR="${PLH_PREFIX:-$(_envpfx)}"; PREFIX_DIR="${PREFIX_DIR:-$REPO/runtime/prefix}"  # PLH_PREFIX: throwaway prefix, exploration only
-TMPD="/tmp/plh-critique"
-mkdir -p "$TMPD"
+TMPD="${XDG_RUNTIME_DIR:-/tmp}/plh-critique-$(id -u)"
+mkdir -p "$TMPD" && chmod 700 "$TMPD"
 
 info() { echo "  # $*"; }
 pass() { echo "  # PASS: $*"; exit 0; }

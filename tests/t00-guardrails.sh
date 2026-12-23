@@ -68,7 +68,7 @@ for r in /etc/udev/rules.d/*parsec* "$REPO"/packaging/*.rules "$REPO"/src/*/*.ru
 done
 # Versioned project code only (no downloads or traces).
 # D-013: VirtualProtect allowed only under src/capture/dxgi/ (DXGI/DXVK vtable hook, never Parsec).
-hits=$(cd "$REPO" && git ls-files -z -- src runtime bin packaging ':!src/capture/dxgi' | xargs -0 -r grep -nE 'WriteProcessMemory|VirtualProtect(Ex)?\(|DetourAttach|MH_CreateHook|chmod +(-R +)?777|chmod +(-R +)?a\+rwx' 2>/dev/null)
+hits=$(cd "$REPO" && git ls-files -z -- src runtime bin packaging ':!src/capture/dxgi' | xargs -0 -r grep -nE 'WriteProcessMemory|VirtualProtect(Ex)?\(|DetourAttach|MH_CreateHook|chmod +(-R +)?(0?777|0?666|a\+rw)' 2>/dev/null)
 [ -z "$hits" ] || { info "forbidden patterns (binary patch / chmod 777):"; echo "$hits" | sed 's/^/  #   /'; bad=1; }
 # The prefix wine must not be a modified system wine: runtime/env.sh points into runtime/.
 if [ -f "$REPO/runtime/env.sh" ]; then

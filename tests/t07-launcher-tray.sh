@@ -65,7 +65,7 @@ echo "  # config round trip ok"
 
 # 6. the tray module loads and its logic works (offscreen, no tray needed)
 python3 -c 'import PySide6.QtWidgets' 2>/dev/null || skip "PySide6 missing: config, launcher and uninstall checks passed, tray code not checked"
-QT_QPA_PLATFORM=offscreen python3 -I - "$ROOT" <<'PY' || fail "tray module"
+QT_QPA_PLATFORM=offscreen python3 -I - "$ROOT" "$T" <<'PY' || fail "tray module"
 import sys, importlib.machinery, importlib.util
 root = sys.argv[1]
 l = importlib.machinery.SourceFileLoader("ptray", root + "/bin/parsec-tray")
@@ -106,8 +106,8 @@ for bad in ("", "0", "1920x", "99999x99999", "100x100", "1920x1080; rm", "5000x1
 for good in ch["PLH_VIRTUAL_DISPLAY_MODE"]:
     assert m.plhconfig.valid_mode(good), good
 # R4: plhconfig.write() must refuse an invalid resolution (fixed by runtime; strict by default, PLH_T07_STRICT_MODE=0 to only report)
-import os, tempfile
-cfgp = os.path.join(tempfile.mkdtemp(), "cfg")
+import os
+cfgp = os.path.join(sys.argv[2], "r4-cfg")
 accepted = []
 for v in ("9999x9999", "abc", "1280x720 ; id", "1921x1080", "1920x2400", "4096x4096"):
     try:
