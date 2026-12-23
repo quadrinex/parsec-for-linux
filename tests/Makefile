@@ -9,8 +9,9 @@ REPO   := $(abspath ..)
 OUT    := $(REPO)/build/tests
 CC     ?= cc
 PECC   ?= x86_64-w64-mingw32-gcc
-CFLAGS := -std=c11 -O2 -Wall -Wextra
-PEFLAGS:= -std=c11 -O2 -Wall -Wextra -static -municode -DUNICODE -D_UNICODE
+CFLAGS  := -std=c11 -O2 -Wall -Wextra -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -Wformat -Wformat-security -fPIE
+LDFLAGS := -pie -Wl,-z,relro,-z,now
+PEFLAGS := -std=c11 -O2 -Wall -Wextra -static -municode -DUNICODE -D_UNICODE
 
 NATIVE := basic xport_srv
 PE     := displaylist vdgrace hello dda_capture sendinput_probe wasapi_loopback clipboard_probe xport_probe pad_malformed
@@ -38,7 +39,7 @@ pe-missing:
 
 $(OUT)/native/%: native/%.c
 	@mkdir -p $(@D)
-	$(CC) $(CFLAGS) -o $@ $<
+	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 $(OUT)/pe/%.exe: pe/%.c pe/plh_test.h
 	@mkdir -p $(@D)

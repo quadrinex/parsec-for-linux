@@ -2,11 +2,13 @@
 # Adversarial review of the plh-bridge daemon (capture, C1) on a PRIVATE instance
 # (temporary runtime dir, test-pattern backend) — never the user's.
 # The TCP port is reachable by ANY local user: we play a hostile local client.
-#   1. random bytes / size 0xFFFFFFFF / message before HELLO / wrong token → connection closed;
+#   1. random bytes / size 0xFFFFFFFF / message before HELLO / wrong token / pre-auth oversize
+#      / ping oversize / crafted 64-bit enc uv_offset overflow → rejected safely, daemon alive;
 #   2. half a message then close → daemon alive;
 #   3. flood: 1100 idle unauthenticated TCP connections, daemon limited to
-#      1024 descriptors (default of a systemd --user service) → during the attack, a
-#      legitimate client must still be served and the daemon must not spin (CPU);
+#      1024 descriptors (default of a systemd --user service) → during the attack, both a
+#      native Unix client (HELLO+PING) and a legitimate TCP client must still be served
+#      and the daemon must not spin (CPU);
 #   4. after the attack: no descriptor leak, legitimate client served.
 . "$(dirname "$0")/lib/common.sh"
 B="$REPO/build/bridge"
@@ -21,7 +23,7 @@ for _ in $(seq 50); do [ -S "$rd/bridge.sock" ] && [ -s "$rd/port" ] && break; s
 A="python3 $TESTS_DIR/tools/bridge_attack.py $rd"
 errs=()
 legit() { PLH_BRIDGE_DIR="$rd" PLH_BRIDGE_FORCE_TCP=1 timeout 20 "$B/plh-captest" -b test -n 30 -q 2>&1 | grep -c '^RESULT.*counter_errors=0'; }
-for c in garbage hugesize prehello badtoken halfmsg; do
+for c in garbage hugesize prehello badtoken halfmsg preauth_oversize ping_oversize enc_uv_overflow; do
   r=$($A $c 2>&1) || errs+=("$c : $r"); info "$r"
   kill -0 $bp 2>/dev/null || { errs+=("daemon dead after \"$c\""); fail "${errs[*]}"; }
 done
@@ -42,6 +44,8 @@ if [ -n "$t0" ] && [ -n "$t1" ]; then
 else
   errs+=("daemon died while measuring CPU during flood")
 fi
+r=$($A unix_ping 2>&1) || errs+=("native Unix HELLO+PING blocked during TCP flood: $r")
+info "native client (Unix) during the attack: $r"
 n=$(legit); info "legitimate client (TCP+token) during the attack: $n output(s) served"
 [ "${n:-0}" -ge 1 ] || errs+=("legitimate client refused during the flood by a local user (denial of service)")
 wait $fp
