@@ -89,7 +89,7 @@ static struct cap_stream *find_stream(struct plh_client *c, uint32_t id)
 int cap_has_virtual_stream(void)
 {
     for (struct cap_stream *s = streams; s; s = s->next)
-        if (s->out.flags & PLH_CAP_OUTPUT_VIRTUAL) return 1;
+        if ((s->out.flags & PLH_CAP_OUTPUT_VIRTUAL) || s->failover_vout) return 1;
     return 0;
 }
 
@@ -379,10 +379,122 @@ void cap_stream_state(struct cap_stream *s, uint32_t state, int32_t status, cons
     plh_send_event(s->client, PLH_MSG_CAP_STATE, &st, sizeof st);
 }
 
+static void failover_cancel(struct cap_stream *s)
+{
+    if (s->failover_tfd >= 0) {
+        plh_timer_del(s->failover_tfd);
+        s->failover_tfd = -1;
+    }
+    s->failover_tries = 0;
+}
+
+static void failover_tick(void *data)
+{
+    struct cap_stream *s = data;
+    if (!s || s->dead || !s->be) {
+        if (s) failover_cancel(s);
+        return;
+    }
+    s->failover_tries++;
+
+    struct plh_cap_output outs[CAP_MAX_OUTPUTS];
+    int n = cap_outputs_query(outs, CAP_MAX_OUTPUTS);
+    const struct plh_cap_output *pick = NULL;
+    int pick_kind = 0; /* 1 = same output, 2 = other real output, 3 = virtual output */
+
+    /* 1. Same output back with matching resolution (brief hotplug / mode reset) */
+    for (int i = 0; i < n; i++) {
+        if (!strcmp(outs[i].name, s->out.name) &&
+            outs[i].width == s->width && outs[i].height == s->height) {
+            pick = &outs[i];
+            pick_kind = 1;
+            break;
+        }
+    }
+    /* 2. Another real output with matching resolution (e.g. turned off DP-2 while HDMI-A-1 stays on) */
+    if (!pick) {
+        for (int i = 0; i < n; i++) {
+            if (outs[i].flags & PLH_CAP_OUTPUT_VIRTUAL) continue;
+            if (outs[i].width != s->width || outs[i].height != s->height) continue;
+            if (!pick || (outs[i].flags & PLH_CAP_OUTPUT_PRIMARY)) {
+                pick = &outs[i];
+                pick_kind = 2;
+            }
+        }
+    }
+    /* 3. No matching real output: if PLH_VIRTUAL_DISPLAY_AUTO is on, fail over onto a matching virtual output */
+    if (!pick && cap_vout_auto_enabled()) {
+        int vr = cap_vout_stream_acquire(s, s->width, s->height);
+        if (vr == PLH_OK || vr == PLH_E_AGAIN)
+            s->failover_vout = 1;
+        for (int i = 0; i < n; i++) {
+            if (!(outs[i].flags & PLH_CAP_OUTPUT_VIRTUAL)) continue;
+            if (outs[i].width == s->width && outs[i].height == s->height) {
+                pick = &outs[i];
+                pick_kind = 3;
+                break;
+            }
+        }
+    }
+
+    if (pick) {
+        struct plh_cap_output prev = s->out;
+        s->out = *pick;
+        s->writing = -1;
+        int r = s->be->start(s, &s->out);
+        if (r == PLH_OK || r == PLH_E_AGAIN) {
+            failover_cancel(s);
+            if (pick_kind != 3 && s->failover_vout) {
+                cap_vout_stream_release(s);
+                s->failover_vout = 0;
+            }
+            if (pick_kind == 1)
+                PLH_INFO(MOD, "stream %u: recovered seamlessly on %s (%ux%u)",
+                         s->id, s->out.name, s->width, s->height);
+            else
+                PLH_INFO(MOD, "stream %u: output %s lost -> switched seamlessly to %s (%ux%u)",
+                         s->id, prev.name, s->out.name, s->width, s->height);
+            return;
+        }
+        s->out = prev;
+    }
+
+    /* Give up after ~3 s (20 * 150 ms) and let the client receive CLOSED / ACCESS_LOST. */
+    if (s->failover_tries >= 20) {
+        failover_cancel(s);
+        if (s->failover_vout) {
+            cap_vout_stream_release(s);
+            s->failover_vout = 0;
+        }
+        cap_stream_state(s, PLH_CAP_STATE_CLOSED, 0, s->failover_reason);
+    }
+}
+
+void cap_stream_backend_lost(struct cap_stream *s, const char *reason)
+{
+    if (!s || s->dead) return;
+    if (!s->opened || !s->be || (s->out.flags & PLH_CAP_OUTPUT_VIRTUAL)) {
+        cap_stream_state(s, PLH_CAP_STATE_CLOSED, 0, reason);
+        return;
+    }
+    if (s->failover_tfd >= 0) return; /* failover already active */
+    snprintf(s->failover_reason, sizeof s->failover_reason, "%s", reason ? reason : "backend closed");
+    s->failover_tries = 0;
+    PLH_WARN(MOD, "stream %u (%s): %s; attempting seamless failover", s->id, s->out.name, s->failover_reason);
+    s->failover_tfd = plh_timer_add(150000000ull, 150000000ull, failover_tick, s);
+    if (s->failover_tfd < 0)
+        cap_stream_state(s, PLH_CAP_STATE_CLOSED, 0, s->failover_reason);
+}
+
 /* ---------------------------------------------------------------- stream */
 static void stream_close(struct cap_stream *s)
 {
-    int was_virt = (s->out.flags & PLH_CAP_OUTPUT_VIRTUAL) != 0;
+    failover_cancel(s);
+    int was_virt = ((s->out.flags & PLH_CAP_OUTPUT_VIRTUAL) != 0) || s->failover_vout;
+    if (s->failover_vout) {
+        cap_vout_stream_release(s);
+        s->failover_vout = 0;
+    }
     if (s->be && s->be->stop) {
         s->be->stop(s);
         s->be = NULL;
@@ -446,6 +558,7 @@ static void handle_open(struct plh_client *c, const struct plh_msg_hdr *h, const
     s->format = req.format ? req.format : PLH_FMT_BGRA8;
     if (s->format != PLH_FMT_BGRA8 && s->format != PLH_FMT_BGRX8) s->format = PLH_FMT_BGRA8;
     s->writing = -1;
+    s->failover_tfd = -1;
     s->width = out->width;
     s->height = out->height;
     s->stride = s->width * 4;

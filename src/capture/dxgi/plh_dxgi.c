@@ -282,7 +282,10 @@ static void on_event(void *u, const struct plh_msg_hdr *h, const void *p)
         if (h->size >= sizeof(struct plh_cap_state)) {
             const struct plh_cap_state *st = p;
             d->rep_state = st->state;
-            if (st->state == PLH_CAP_STATE_CLOSED || st->state == PLH_CAP_STATE_ERROR) {
+            if (st->state == PLH_CAP_STATE_STREAMING && d->got_first) {
+                /* Stream recovered / failed over onto a new output: force full upload on next frame. */
+                d->got_first = 0;
+            } else if (st->state == PLH_CAP_STATE_CLOSED || st->state == PLH_CAP_STATE_ERROR) {
                 d->closing = 1;
                 WakeAllConditionVariable(&d->cv);
             }
@@ -714,6 +717,8 @@ static enumout_fn g_orig_enumout;
 static getdesc_fn g_orig_getdesc;
 static getdesc1_fn g_orig_getdesc1;
 static IDXGIAdapter *g_adapter;               /* pinned DXVK adapter 0 */
+static LUID g_adapter_luid;
+static int g_have_luid;
 static IDXGIOutput *g_ph;                     /* pinned placeholder object */
 static struct vd_state { int active; RECT rect; WCHAR name[32]; DWORD hz; int real_listed; } g_vd;  /* guarded by g_lock */
 static LONG g_vout_users;
@@ -784,7 +789,15 @@ static HRESULT STDMETHODCALLTYPE my_EnumOutputs(IDXGIAdapter *s, UINT i, IDXGIOu
     { static volatile LONG n; if (diag_on() && InterlockedIncrement(&n) <= 300)
         dlog("IDXGIAdapter::EnumOutputs(%u) tid %lu -> 0x%08lx obj %p", i, (unsigned long)GetCurrentThreadId(), hr, (hr == S_OK && o) ? (void *)*o : NULL); }
     if (hr != DXGI_ERROR_NOT_FOUND || !o) return hr;
-    if (s != g_adapter) return hr;
+    if (g_have_luid) {
+        DXGI_ADAPTER_DESC ad;
+        if (FAILED(IDXGIAdapter_GetDesc(s, &ad)) ||
+            ad.AdapterLuid.LowPart != g_adapter_luid.LowPart ||
+            ad.AdapterLuid.HighPart != g_adapter_luid.HighPart)
+            return hr;
+    } else if (s != g_adapter) {
+        return hr;
+    }
     glock();
     int act = g_vd.active;
     LeaveCriticalSection(&g_lock);
@@ -820,7 +833,65 @@ static HRESULT STDMETHODCALLTYPE my_EnumOutputs(IDXGIAdapter *s, UINT i, IDXGIOu
     return S_OK;
 }
 
-static int count_monitors_cb(HMONITOR m, HDC dc, LPRECT r, LPARAM p) { (void)m; (void)dc; (void)r; (*(int *)p)++; return TRUE; }
+struct win_mons { RECT r[16]; int n; };
+static BOOL CALLBACK collect_monitors_cb(HMONITOR m, HDC dc, LPRECT rc, LPARAM p)
+{
+    (void)dc;
+    struct win_mons *wm = (struct win_mons *)p;
+    if (wm->n >= 16) return FALSE;
+    MONITORINFO mi;
+    mi.cbSize = sizeof mi;
+    if (GetMonitorInfoW(m, &mi)) wm->r[wm->n++] = mi.rcMonitor;
+    else if (rc) wm->r[wm->n++] = *rc;
+    return TRUE;
+}
+
+static int derive_translation_from_rects(const RECT *all, int na, const struct plh_cap_output *bo, int nb, int *txo, int *tyo)
+{
+    if (na <= 0 || nb <= 0) return 0;
+    /* 1. Exact global match */
+    for (int t = 0; t < nb; t++) {
+        int tx = bo[t].x - all[0].left, ty = bo[t].y - all[0].top, ok = 1;
+        for (int i = 0; i < na && ok; i++) {
+            int f = -1;
+            for (int j = 0; j < nb; j++)
+                if (bo[j].x - tx == all[i].left && bo[j].y - ty == all[i].top &&
+                    (int)bo[j].width == all[i].right - all[i].left && (int)bo[j].height == all[i].bottom - all[i].top)
+                    { f = j; break; }
+            if (f < 0) ok = 0;
+        }
+        if (ok) { *txo = tx; *tyo = ty; return 1; }
+    }
+    /* 2. Best-fit partial match */
+    int mw = (int)(all[0].right - all[0].left), mh = (int)(all[0].bottom - all[0].top);
+    int best_hit = -1, best_score = 0, best_tx = 0, best_ty = 0;
+    long long best_dist = -1;
+    for (int t = 0; t < nb; t++) {
+        if ((int)bo[t].width != mw || (int)bo[t].height != mh) continue;
+        int tx = bo[t].x - all[0].left, ty = bo[t].y - all[0].top, score = 0;
+        for (int i = 0; i < na; i++)
+            for (int j = 0; j < nb; j++)
+                if (bo[j].x - tx == all[i].left && bo[j].y - ty == all[i].top &&
+                    (int)bo[j].width == all[i].right - all[i].left && (int)bo[j].height == all[i].bottom - all[i].top)
+                    { score++; break; }
+        long long dist = llabs((long long)bo[t].x - all[0].left) + llabs((long long)bo[t].y - all[0].top);
+        if (score > best_score || (score == best_score && (best_dist < 0 || dist < best_dist))) {
+            best_score = score; best_hit = t; best_tx = tx; best_ty = ty; best_dist = dist;
+        }
+    }
+    if (best_hit >= 0) { *txo = best_tx; *tyo = best_ty; return 1; }
+    /* 3. Closest-size fallback against all[0] */
+    int best = 0;
+    long long best_cost = -1;
+    for (int j = 0; j < nb; j++) {
+        long long cost = (llabs((long long)bo[j].width - mw) + llabs((long long)bo[j].height - mh)) * 10000 +
+                         llabs((long long)bo[j].x - all[0].left) + llabs((long long)bo[j].y - all[0].top);
+        if (best_cost < 0 || cost < best_cost) { best_cost = cost; best = j; }
+    }
+    *txo = bo[best].x - all[0].left;
+    *tyo = bo[best].y - all[0].top;
+    return 1;
+}
 
 static void vd_registry(const struct vd_state *v, int offered)
 {
@@ -876,26 +947,27 @@ static void vd_apply_state(const struct plh_display_state *st, struct conn_ref *
         vd_registry(NULL, 0);
         return;
     }
-    int nwine = 0;
-    EnumDisplayMonitors(NULL, NULL, count_monitors_cb, (LPARAM)&nwine);
+    struct win_mons wm;
+    memset(&wm, 0, sizeof wm);
+    EnumDisplayMonitors(NULL, NULL, collect_monitors_cb, (LPARAM)&wm);
+    int nwine = wm.n;
     int real_listed = st->virtual_active && nwine > (int)st->real_total;
-    /* Windows -> KWin translation from the real layout */
-    int tx = 0, ty = 0, which = -1, have_t = 0;
+    /* Windows -> KWin translation directly from live Win32 monitors (never uses stale g_adapter or spams DXVK) */
+    int tx = 0, ty = 0, have_t = 0;
+    uint32_t nb = 0;
     uint8_t lbuf[sizeof(struct plh_cap_output_list) + 16 * sizeof(struct plh_cap_output)];
     uint32_t ll = 0;
-    IDXGIOutput *o0 = NULL;
-    if (g_orig_enumout(g_adapter, 0, &o0) == S_OK) {
-        if (!plh_conn_request(cr->c, PLH_MSG_CAP_LIST_OUTPUTS, NULL, 0, lbuf, sizeof lbuf, &ll, 5000) &&
-            ll >= sizeof(struct plh_cap_output_list)) {
-            const struct plh_cap_output_list *lst = (const void *)lbuf;
-            if (lst->count <= 16 && ll >= sizeof(*lst) + (size_t)lst->count * sizeof(struct plh_cap_output)) {
-                have_t = lst->count && match_output(o0, (const void *)(lbuf + sizeof *lst), (int)lst->count, &which, &tx, &ty);
-            }
+    if (!plh_conn_request(cr->c, PLH_MSG_CAP_LIST_OUTPUTS, NULL, 0, lbuf, sizeof lbuf, &ll, 5000) &&
+        ll >= sizeof(struct plh_cap_output_list)) {
+        const struct plh_cap_output_list *lst = (const void *)lbuf;
+        if (lst->count <= 16 && ll >= sizeof(*lst) + (size_t)lst->count * sizeof(struct plh_cap_output)) {
+            nb = lst->count;
+            if (nb > 0 && nwine > 0)
+                have_t = derive_translation_from_rects(wm.r, nwine, (const void *)(lbuf + sizeof *lst), (int)nb, &tx, &ty);
         }
-        IDXGIOutput_Release(o0);
     }
     if (!have_t) {
-        plog("virtual display: cannot derive the Windows->KWin translation, placeholder not offered");
+        plog("virtual display: cannot derive the Windows->KWin translation (nwine=%d nb=%u), placeholder not offered", nwine, nb);
         glock(); g_vd.active = 0; LeaveCriticalSection(&g_lock);
         return;
     }
@@ -1280,6 +1352,11 @@ static BOOL CALLBACK install_patch_once(PINIT_ONCE once, PVOID param, PVOID *ctx
             void **vt6 = *(void ***)o6;
             patch_slot(vt6, offsetof(IDXGIOutput6Vtbl, GetDesc1) / sizeof(void *), (void *)my_GetDesc1, (void **)&g_orig_getdesc1);
             IDXGIOutput6_Release(o6);
+        }
+        DXGI_ADAPTER_DESC adesc;
+        if (SUCCEEDED(IDXGIAdapter_GetDesc(a, &adesc))) {
+            g_adapter_luid = adesc.AdapterLuid;
+            g_have_luid = 1;
         }
         IDXGIAdapter_AddRef(a);
         InterlockedExchangePointer((PVOID *)&g_adapter, a);

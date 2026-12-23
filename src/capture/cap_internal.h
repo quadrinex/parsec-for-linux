@@ -26,6 +26,9 @@ void cap_vout_stream_closed(void);
 void cap_vout_subscribe(struct plh_client *c);
 void cap_vout_broadcast_state(void);
 void cap_vout_on_outputs_changed(void);
+int  cap_vout_auto_enabled(void);
+int  cap_vout_stream_acquire(void *owner_tag, uint32_t w, uint32_t h);
+void cap_vout_stream_release(void *owner_tag);
 void cap_vout_fini(void);
 int  cap_vout_init(void);   /* starts the no-output keeper */
 int  cap_has_virtual_stream(void);
@@ -95,6 +98,10 @@ struct cap_stream {
     int                 opened;
     int                 pending_state;
     struct plh_cap_state deferred_state;
+    int                 failover_tfd;
+    int                 failover_tries;
+    int                 failover_vout;
+    char                failover_reason[128];
     struct cap_stream  *next;
 };
 
@@ -111,5 +118,6 @@ void     cap_stream_cursor(struct cap_stream *s, int visible, int32_t x, int32_t
                            const uint8_t *bgra, uint32_t w, uint32_t h, uint32_t src_stride,
                            int32_t hot_x, int32_t hot_y);
 void     cap_stream_state(struct cap_stream *s, uint32_t state, int32_t status, const char *msg);
+void     cap_stream_backend_lost(struct cap_stream *s, const char *reason);
 
 #endif

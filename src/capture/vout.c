@@ -220,7 +220,7 @@ static void create_poll_tick(void *data)
 static void request_create(struct plh_client *c, const struct plh_msg_hdr *h, const struct plh_vout_create *rq)
 {
     if (creating) {
-        if (c == KEEPER && waiter_has(KEEPER)) return;
+        if (!h && waiter_has(c)) return;
         if (nwaiters >= MAX_OWNERS) {
             if (c != KEEPER && h && h->seq) plh_reply_error(c, h, PLH_E_BUSY, "too many pending virtual output requests");
             return;
@@ -442,6 +442,35 @@ void cap_vout_client_gone(struct plh_client *c)
 void cap_vout_stream_closed(void)
 {
     drop_if_unowned();
+}
+
+int cap_vout_auto_enabled(void)
+{
+    return env_flag("PLH_VIRTUAL_DISPLAY_AUTO");
+}
+
+int cap_vout_stream_acquire(void *owner_tag, uint32_t w, uint32_t h)
+{
+    if (!owner_tag) return PLH_E_INVAL;
+    if (!env_flag("PLH_VIRTUAL_DISPLAY_AUTO")) return PLH_E_PERM;
+    struct plh_client *tag = (struct plh_client *)owner_tag;
+    struct plh_vout_create rq = { w, h, 0, 0 };
+    request_create(tag, NULL, &rq);
+    if (owner_idx(tag) >= 0 && cap_kwin_vout_alive()) return PLH_OK;
+    if (creating && waiter_has(tag)) return PLH_E_AGAIN;
+    return PLH_E_IO;
+}
+
+void cap_vout_stream_release(void *owner_tag)
+{
+    if (!owner_tag) return;
+    struct plh_client *tag = (struct plh_client *)owner_tag;
+    remove_waiter(tag);
+    int i = owner_idx(tag);
+    if (i >= 0) {
+        owners[i] = owners[--nowners];
+        drop_if_unowned();
+    }
 }
 
 static int keeper_owned(void) { return owner_idx(KEEPER) >= 0; }

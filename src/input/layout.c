@@ -117,7 +117,10 @@ int plh_layout_snapshot(const struct plh_output *k, int nk, plh_rect *desk, int 
     if (plh_kwin_primary_translation(k, nk, tx, ty) == 0) return 0;
     for (int j = 0; j < nk; j++)
         if (!plh_output_is_virtual(k[j].name)) { *tx = k[j].x; *ty = k[j].y; return 0; }
-    return -1;
+    /* Only virtual output(s) exist (e.g. all physical monitors off): anchor on k[0]. */
+    *tx = k[0].x;
+    *ty = k[0].y;
+    return 0;
 }
 
 void plh_translation_shift(int *tx, int *ty, int old_dx, int old_dy, int new_dx, int new_dy)

@@ -157,11 +157,15 @@ static int ensure_wl(void)
     return 0;
 }
 
+static void kwin_stop(struct cap_stream *s);
+
 static void st_closed(void *d, struct zkde_screencast_stream_unstable_v1 *st)
 {
     (void)st;
     struct kwin_be *k = d;
-    cap_stream_state(k->s, PLH_CAP_STATE_CLOSED, 0, "KWin closed the stream");
+    struct cap_stream *s = k->s;
+    kwin_stop(s);
+    cap_stream_backend_lost(s, "KWin closed the stream");
 }
 static void start_pw(struct kwin_be *k, const char *target, uint32_t node)
 {
