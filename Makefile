@@ -1,12 +1,19 @@
 # Root Makefile: delegates to each module (each has its own local Makefile).
 MODULES := src/bridge src/capture src/encode src/input src/audio src/clipboard
+MINGW_CC ?= x86_64-w64-mingw32-gcc
 
-.PHONY: all amf test test-full clean $(MODULES)
+.PHONY: all amf runtime test test-full clean $(MODULES)
 
-all: $(MODULES) amf
+all: $(MODULES) amf runtime
 
 amf: src/encode
 	$(MAKE) -C src/encode amf
+
+runtime: build/runtime/winctl.exe
+
+build/runtime/winctl.exe: runtime/tools/winctl.c
+	@mkdir -p $(dir $@)
+	$(MINGW_CC) -O2 -Wall -Wextra -municode -o $@ $<
 
 $(MODULES):
 	@if [ -f $@/Makefile ]; then $(MAKE) -C $@; else echo "[skip] $@ : no Makefile"; fi

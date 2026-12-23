@@ -14,11 +14,16 @@ done
 HERE="$(cd "$(dirname "$0")" && pwd)"
 run() { echo "+ $*"; [ "$DRY" = 1 ] || "$@"; }
 
+# Stop user systemd units first so Restart=on-failure does not respawn parsec-tray.
+if command -v systemctl >/dev/null 2>&1; then
+  run systemctl --user stop parsec-tray.service parsec-linux-host.service 2>/dev/null || true
+fi
+
 # Stop the host if it is running.
 if [ -x "$HERE/bin/parsec-linux-host" ]; then run "$HERE/bin/parsec-linux-host" stop || true; fi
 
 # The tray icon (it survives host restarts, so `stop` leaves it).
-run pkill -f 'bin/parsec-tra[y]' || true
+run pkill -u "$(id -u)" -f 'bin/parsec-tra[y]' || true
 
 # --- Undo steps (one per ROLLBACK.md line) ---
 BASE_PKGS="$HERE/backups/pkglist-all-20261030-072800.txt"
@@ -56,16 +61,24 @@ with open(tmp, "w") as f:
 os.replace(tmp, path)
 PY
 fi
-# [8] tray unit, settings saved outside the repository  ([6] and [8] units are removed by `disable`)
-run rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/parsec-for-linux/config.env"
+# [8] tray unit, settings saved outside the repository ([6] and [8] units are removed by `disable`)
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/parsec-for-linux"
+run rm -f "$DATA_HOME/config.env"
 # [7] application menu entry and icon
 if [ -x "$HERE/bin/parsec-linux-host" ]; then run "$HERE/bin/parsec-linux-host" launcher remove; fi
 # [6] optional user systemd service (host and tray)
 if [ -e "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/parsec-linux-host.service" ] || [ -e "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/parsec-tray.service" ]; then
   run "$HERE/bin/parsec-linux-host" disable
 fi
-# [5] project user data
-run rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/parsec-linux-host" "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/plh-bridge"
+# [5] project user data, runtime PID/lock/socket files, and build caches
+UID_CUR="$(id -u)"
+RT_DIR="${XDG_RUNTIME_DIR:-/run/user/$UID_CUR}"
+run rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/parsec-linux-host" "$RT_DIR/plh-bridge"
+run rm -f "$RT_DIR/plh-bridge-host.pid" "$RT_DIR/plh-host-$UID_CUR.lock" "$RT_DIR/parsec-tray-$UID_CUR" "/tmp/plh-host-$UID_CUR.lock"
+run rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/parsec-for-linux"
+if [ -e /tmp/plh-eclaireur/winebuild ] && [ -O /tmp/plh-eclaireur/winebuild ]; then
+  run rm -rf /tmp/plh-eclaireur/winebuild
+fi
 # [4] flat acceleration profile of the virtual mouse (kcminputrc)
 if command -v kwriteconfig6 >/dev/null; then
   for k in PointerAccelerationProfile PointerAcceleration; do
@@ -78,17 +91,29 @@ run sudo rm -f /etc/modules-load.d/70-parsec-linux-host-uinput.conf
 if [ -e /etc/udev/rules.d/70-parsec-linux-host-uinput.rules ]; then
   run sudo rm -f /etc/udev/rules.d/70-parsec-linux-host-uinput.rules
   run sudo udevadm control --reload
+  run sudo udevadm trigger --name-match=uinput
 fi
-# [1] mingw-w64 (only the packages absent from the initial state)
-rm_pkgs=()
-for p in mingw-w64-gcc mingw-w64-binutils mingw-w64-crt mingw-w64-headers mingw-w64-winpthreads; do
-  pacman -Q "$p" >/dev/null 2>&1 && ! was_installed "$p" && rm_pkgs+=("$p")
-done
-[ ${#rm_pkgs[@]} -gt 0 ] && run sudo pacman -Rns --noconfirm "${rm_pkgs[@]}"
+# [1] mingw-w64 (only when a pre-install package baseline exists, so pre-existing toolchains are kept)
+if [ -f "$BASE_PKGS" ] && command -v pacman >/dev/null 2>&1; then
+  rm_pkgs=()
+  for p in mingw-w64-gcc mingw-w64-binutils mingw-w64-crt mingw-w64-headers mingw-w64-winpthreads; do
+    pacman -Q "$p" >/dev/null 2>&1 && ! was_installed "$p" && rm_pkgs+=("$p")
+  done
+  [ ${#rm_pkgs[@]} -gt 0 ] && run sudo pacman -Rns --noconfirm "${rm_pkgs[@]}"
+elif command -v pacman >/dev/null 2>&1; then
+  echo "warning: package baseline not found ($BASE_PKGS); skipping package removal" >&2
+fi
 
 # --- Project-specific data ---
-. "$HERE/runtime/env.sh"
-if [ "$KEEP_PREFIX" = 0 ] && [ -n "$WINEPREFIX" ] && [ -d "$WINEPREFIX" ]; then
-  run rm -rf "$WINEPREFIX"
+# PLH_NO_MKDIR=1 prevents env.sh from recreating downloads/ or traces/ during uninstall or --dry-run.
+PLH_NO_MKDIR=1 . "$HERE/runtime/env.sh"
+if [ "$KEEP_PREFIX" = 0 ]; then
+  if [ -n "${WINEPREFIX:-}" ] && [ -d "$WINEPREFIX" ]; then
+    run rm -rf "$WINEPREFIX"
+  fi
+  for sub in downloads traces prefix; do
+    [ -d "$DATA_HOME/$sub" ] && run rm -rf "$DATA_HOME/$sub"
+  done
+  [ -d "$DATA_HOME" ] && run rmdir "$DATA_HOME" 2>/dev/null || true
 fi
 echo "uninstall complete."

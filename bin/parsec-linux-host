@@ -10,17 +10,19 @@ UNIT_DST="$UNIT_DIR/$UNIT"
 TRAY_UNIT_DST="$UNIT_DIR/$TRAY_UNIT"
 APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 DESKTOP_DST="$APPS_DIR/parsec-for-linux.desktop"
+UID_CUR="$(id -u)"
+LOCKFILE="${XDG_RUNTIME_DIR:-/tmp}/plh-host-$UID_CUR.lock"
 . "$ROOT/runtime/env.sh"
 . "$ROOT/runtime/bridge-pid.sh"
-LOG="$WINEPREFIX/drive_c/users/$USER/AppData/Roaming/Parsec/log.txt"
+LOG="$WINEPREFIX/drive_c/users/${USER:-$(id -un)}/AppData/Roaming/Parsec/log.txt"
 
-running() { pgrep -f 'parsecd\.exe' >/dev/null; }
+running() { pgrep -u "$UID_CUR" -f 'parsecd\.exe' >/dev/null; }
 
 client_connected() {
-    # A crash leaves "connected." as the last line of the log.
+    # A crash leaves "connected." as the last line of the log; ignore entries before the latest startup.
     running && [ -f "$LOG" ] || return 1
     # The Parsec log uses CRLF line endings.
-    tr -d '\r' <"$LOG" | grep -aE ' (dis)?connected\.$' | tail -1 | grep -q ' connected\.$'
+    tr -d '\r' <"$LOG" | awk '/===== Parsec: Started =====/ { st = "" } / (dis)?connected\.$/ { st = $0 } END { exit (st ~ / connected\.$/) ? 0 : 1 }'
 }
 
 # At session start the screens appear one at a time, and Wine keeps the layout it saw first.
@@ -28,8 +30,15 @@ client_connected() {
 # live, so it is left out; so are the monitor count and indexes it shifts.
 screen_layout() {
     local out
-    out="$(xrandr --listmonitors 2>/dev/null)" || out="$(kscreen-doctor -o 2>/dev/null)" || return 0
-    printf '%s\n' "$out" | grep -v -e 'Virtual-plh' -e '^Monitors:' | sed -E 's/^ *[0-9]+: //'
+    if out="$(xrandr --listmonitors 2>/dev/null)" && [ -n "$out" ]; then
+        printf '%s\n' "$out" | grep -v -e 'Virtual-plh' -e '^Monitors:' | sed -E 's/^ *[0-9]+: //'
+    elif out="$(kscreen-doctor -o 2>/dev/null)" && [ -n "$out" ]; then
+        printf '%s\n' "$out" | awk '
+            { gsub(/\033\[[0-9;]*m/, "") }
+            /^Output:/ { skip = ($0 ~ /Virtual-plh/) }
+            !skip { print }
+        '
+    fi
 }
 
 wait_for_screens() {
@@ -44,7 +53,7 @@ wait_for_screens() {
 
 have_tray() { python3 -c 'import PySide6.QtWidgets' 2>/dev/null; }
 
-tray_running() { pgrep -f 'bin/parsec-tra[y]' >/dev/null; }
+tray_running() { pgrep -u "$UID_CUR" -f 'bin/parsec-tra[y]' >/dev/null; }
 
 # The tray is optional: without PySide6 the host runs as before. One tray only, and it survives
 # host restarts (stop never touches it).
@@ -57,6 +66,17 @@ ensure_tray() {
     setsid nohup "$ROOT/bin/parsec-tray" >"$PLH_TRACES/parsec-tray.log" 2>&1 </dev/null &
 }
 
+with_host_lock() {
+    if [ -n "${PLH_HOST_LOCK_HELD:-}" ]; then
+        "$@"
+        return $?
+    fi
+    ( umask 077; : >> "$LOCKFILE" )
+    chmod 0600 "$LOCKFILE" 2>/dev/null || true
+    # -o closes the lock fd in the child so background daemons never hold the lock open.
+    PLH_HOST_LOCK_HELD=1 flock -w 60 -o "$LOCKFILE" "$0" "$@"
+}
+
 start() {
     ensure_tray
     if running; then echo "already running"; return 0; fi
@@ -64,9 +84,14 @@ start() {
     local layout
     layout="$(screen_layout)"
     [ -z "$layout" ] || printf '%s\n' "$layout" >"$PLH_TRACES/screen-layout"
-    pgrep -f 'parsec-linux-host[ ]watch' >/dev/null || nohup "$0" watch >/dev/null 2>&1 </dev/null &
-    "$ROOT/runtime/run-parsec.sh" --full
-    [ "${PLH_SHOW_WINDOW:-0}" = 1 ] || hide_window >/dev/null 2>&1 </dev/null &
+    if ! pgrep -u "$UID_CUR" -f 'parsec-linux-host[ ]watch' >/dev/null; then
+        nohup "$0" watch >/dev/null 2>&1 </dev/null &
+    fi
+    "$ROOT/runtime/run-parsec.sh" --full || return $?
+    if [ "${PLH_SHOW_WINDOW:-0}" != 1 ]; then
+        hide_window >/dev/null 2>&1 </dev/null &
+        echo $! > "$PLH_TRACES/hide-window.pid"
+    fi
 }
 
 # Wine and the uinput absolute device only know the layout seen at start: a screen change needs
@@ -85,7 +110,9 @@ watch_screens() {
         while client_connected; do sleep 3; done
         screens_changed || continue
         # A flapping layout must not restart in a loop.
-        [ $(($(date +%s) - $(stat -c %Y "$PLH_TRACES/screen-layout"))) -ge 60 ] || continue
+        local mtime
+        mtime="$(stat -c %Y "$PLH_TRACES/screen-layout" 2>/dev/null || echo 0)"
+        [ $(($(date +%s) - mtime)) -ge 60 ] || continue
         exec "$0" restart
     done
 }
@@ -94,7 +121,7 @@ watch_screens() {
 # says it is "out of date or corrupt" (cc*.txt next to its log). Do not kill it while it starts.
 parsec_age() {
     local pid
-    pid="$(pgrep -of 'parsecd\.exe')" || return 1
+    pid="$(pgrep -u "$UID_CUR" -of 'parsecd\.exe')" || return 1
     ps -o etimes= -p "$pid" 2>/dev/null | tr -d ' '
 }
 
@@ -103,20 +130,34 @@ crash_blocked() {
 }
 
 stop() {
-    local age i
+    local age i hpid
     for i in $(seq 30); do
         age="$(parsec_age)" || break
         [ "${age:-0}" -ge "${PLH_PARSEC_SETTLE:-20}" ] && break
         sleep 1
     done
-    # Order: the relay first (it releases keys and buttons on exit), then the daemon.
-    pkill -f 'parsec-linux-host[ ]watch' 2>/dev/null
-    pkill -f 'plh-pad-relay\.exe' 2>/dev/null
-    pkill -f 'plh-input-hook\.exe' 2>/dev/null
-    pkill -f 'plh-clipsync\.exe' 2>/dev/null
-    pkill -f 'plh-clipd\.sh' 2>/dev/null
+    if [ -f "$PLH_TRACES/hide-window.pid" ]; then
+        hpid="$(cat "$PLH_TRACES/hide-window.pid" 2>/dev/null || true)"
+        if [ -n "$hpid" ] && tr '\0' ' ' <"/proc/$hpid/cmdline" 2>/dev/null | grep -q 'parsec-linux-host'; then
+            kill "$hpid" 2>/dev/null || true
+        fi
+        rm -f "$PLH_TRACES/hide-window.pid"
+    fi
+    # Order: the relays first (they release keys and buttons on exit), then wineserver and the bridge.
+    pkill -u "$UID_CUR" -f 'parsec-linux-host[ ]watch' 2>/dev/null
+    pkill -u "$UID_CUR" -f 'plh-pad-relay\.exe' 2>/dev/null
+    pkill -u "$UID_CUR" -f 'plh-input-hook\.exe' 2>/dev/null
+    pkill -u "$UID_CUR" -f 'plh-clipsync\.exe' 2>/dev/null
+    pkill -u "$UID_CUR" -f 'plh-clipd\.sh' 2>/dev/null
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        pgrep -u "$UID_CUR" -f 'plh-(input-hook|pad-relay)\.exe' >/dev/null || break
+        sleep 0.2
+    done
     if [ -d "$WINEPREFIX" ]; then
-        "$WINESERVER" -k 2>/dev/null
+        "$WINESERVER" -k 2>/dev/null || true
+        if command -v timeout >/dev/null 2>&1; then
+            timeout 5 "$WINESERVER" -w 2>/dev/null || true
+        fi
     fi
     # Only the host's bridge, and bridges that took over the host's runtime directory; test bridges
     # with their own --runtime-dir are left alone.
@@ -124,6 +165,12 @@ stop() {
     local pid
     for pid in $(plh_stray_bridges); do kill "$pid" 2>/dev/null; done
     return 0
+}
+
+restart() {
+    stop
+    sleep 2
+    start
 }
 
 status() {
@@ -138,11 +185,11 @@ status() {
             plh-clipsync) pat='plh-clipsync\.exe' ;;
             layout-watch) pat='parsec-linux-host[ ]watch' ;;
         esac
-        if [ "$name" = parsecd ] && pgrep -f "$pat" >/dev/null && crash_blocked; then
+        if [ "$name" = parsecd ] && pgrep -u "$UID_CUR" -f "$pat" >/dev/null && crash_blocked; then
             printf '%-16s blocked (crash counter, see README)\n' "$name"; rc=3; continue
         fi
         if { [ "$name" = plh-bridge ] && plh_host_bridge_pid >/dev/null; } ||
-           { [ "$name" != plh-bridge ] && pgrep -f "$pat" >/dev/null; }; then printf '%-16s running\n' "$name"
+           { [ "$name" != plh-bridge ] && pgrep -u "$UID_CUR" -f "$pat" >/dev/null; }; then printf '%-16s running\n' "$name"
         else printf '%-16s stopped\n' "$name"; [ "$name" = layout-watch ] || rc=3; fi
     done
     if client_connected; then echo "client           connected"; else echo "client           none"; fi
@@ -151,18 +198,28 @@ status() {
 
 # Shows the Parsec window, which Parsec hides when it starts. Starts the host first if needed.
 winctl_exe() {
-    local winctl="$ROOT/build/runtime/winctl.exe" src="$ROOT/runtime/tools/winctl.c"
-    if [ ! -f "$winctl" ] || [ "$src" -nt "$winctl" ]; then
-        mkdir -p "$ROOT/build/runtime"
-        x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -municode -o "$winctl" "$src" 2>/dev/null || true
+    local prebuilt="$ROOT/build/runtime/winctl.exe"
+    local src="$ROOT/runtime/tools/winctl.c"
+    if [ -f "$prebuilt" ] && { [ ! "$src" -nt "$prebuilt" ] || ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; }; then
+        echo "$prebuilt"
+        return 0
     fi
-    echo "$winctl"
+    local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/parsec-for-linux"
+    local cached="$cache_dir/winctl.exe"
+    if [ ! -f "$cached" ] || [ "$src" -nt "$cached" ]; then
+        if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+            mkdir -p "$cache_dir"
+            x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -municode -o "$cached" "$src" 2>/dev/null || true
+        fi
+    fi
+    if [ -f "$cached" ]; then echo "$cached"; else echo "$prebuilt"; fi
 }
 
 # Parsec opens its window at launch: hide it once it exists, as closing it to the tray would.
 hide_window() {
     local winctl hidden=0 i
     winctl="$(winctl_exe)"
+    [ -f "$winctl" ] || return 0
     for i in $(seq 60); do
         if WINEDEBUG=-all "$WINE" "$winctl" hide Parsec >/dev/null 2>&1; then hidden=$((hidden + 1)); fi
         # It can show itself again while starting up.
@@ -174,7 +231,7 @@ hide_window() {
 open_parsec() {
     local winctl i
     winctl="$(winctl_exe)"
-    running || PLH_SHOW_WINDOW=1 start >/dev/null
+    running || PLH_SHOW_WINDOW=1 with_host_lock start >/dev/null || return $?
     for i in $(seq 60); do
         if WINEDEBUG=-all "$WINE" "$winctl" show Parsec >/dev/null 2>&1; then return 0; fi
         sleep 1
@@ -188,10 +245,46 @@ open_parsec() {
 open_config() {
     if ! have_tray; then
         echo "the settings window needs PySide6 (pacman -S pyside6)." >&2
-        echo "settings file: $(python3 -c "import sys; sys.path.insert(0, '$ROOT/runtime'); import plhconfig; print(plhconfig.config_path())")" >&2
+        echo "settings file: $(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import plhconfig; print(plhconfig.config_path())' "$ROOT/runtime")" >&2
         return 1
     fi
     exec "$ROOT/bin/parsec-tray" --settings
+}
+
+render_template() { # template_file placeholder value dest_file
+    PLH_PH="$2" PLH_VAL="$3" awk '
+        BEGIN { ph = ENVIRON["PLH_PH"]; val = ENVIRON["PLH_VAL"]; n = length(ph) }
+        {
+            out = ""; s = $0
+            while ((i = index(s, ph)) > 0) {
+                out = out substr(s, 1, i - 1) val
+                s = substr(s, i + n)
+            }
+            print out s
+        }
+    ' "$1" >"$4"
+}
+
+format_desktop_exec() {
+    local p=$1
+    local specials=$' \t\n"\'\\><~|&;$*?()#`'
+    case "$p" in
+        *["$specials"]*)
+            p="${p//\\/\\\\}"
+            p="${p//\"/\\\"}"
+            p="${p//\`/\\\`}"
+            p="${p//\$/\\\$}"
+            printf '"%s"' "$p"
+            ;;
+        *) printf '%s' "$p" ;;
+    esac
+}
+
+escape_systemd_quoted() {
+    local p=$1
+    p="${p//\\/\\\\}"
+    p="${p//\"/\\\"}"
+    printf '%s' "$p"
 }
 
 # Application menu entry and its icon. The icon is made here from what is on this machine.
@@ -199,12 +292,14 @@ launcher() {
     case "${1:-}" in
         add)
             mkdir -p "$APPS_DIR"
-            sed "s|@BIN@|$ROOT/bin/parsec-linux-host|g" "$ROOT/packaging/desktop/parsec-for-linux.desktop" >"$DESKTOP_DST"
+            local bin_exec
+            bin_exec="$(format_desktop_exec "$ROOT/bin/parsec-linux-host")"
+            render_template "$ROOT/packaging/desktop/parsec-for-linux.desktop" "@BIN@" "$bin_exec" "$DESKTOP_DST"
             python3 -I "$ROOT/runtime/make-icon.py" install || true
             command -v kbuildsycoca6 >/dev/null && kbuildsycoca6 >/dev/null 2>&1 || true
             # A Parsec entry generated by Wine would appear twice in the menu.
-            grep -lsE '^Exec=.*parsecd' "$APPS_DIR"/*.desktop "$APPS_DIR"/wine/Programs/*/*.desktop "$APPS_DIR"/wine/Programs/*.desktop 2>/dev/null |
-                grep -v "$DESKTOP_DST" | sed 's/^/warning: duplicate menu entry: /' >&2
+            ( grep -lsE '^Exec=.*parsecd' "$APPS_DIR"/*.desktop "$APPS_DIR"/wine/Programs/*/*.desktop "$APPS_DIR"/wine/Programs/*.desktop 2>/dev/null || true ) |
+                grep -F -x -v "$DESKTOP_DST" | sed 's/^/warning: duplicate menu entry: /' >&2 || true
             ;;
         remove)
             rm -f "$DESKTOP_DST"
@@ -216,9 +311,9 @@ launcher() {
 }
 
 case "${1:-}" in
-    start) start ;;
-    stop) stop ;;
-    restart) stop; sleep 2; start ;;
+    start) with_host_lock start ;;
+    stop) with_host_lock stop ;;
+    restart) with_host_lock restart ;;
     status) status ;;
     watch) watch_screens ;;
     open) open_parsec ;;
@@ -226,8 +321,9 @@ case "${1:-}" in
     launcher) launcher "${2:-}" ;;
     enable)
         mkdir -p "$UNIT_DIR"
-        sed "s|@ROOT@|$ROOT|g" "$ROOT/packaging/systemd/$UNIT" >"$UNIT_DST"
-        sed "s|@ROOT@|$ROOT|g" "$ROOT/packaging/systemd/$TRAY_UNIT" >"$TRAY_UNIT_DST"
+        root_sd="$(escape_systemd_quoted "$ROOT")"
+        render_template "$ROOT/packaging/systemd/$UNIT" "@ROOT@" "$root_sd" "$UNIT_DST"
+        render_template "$ROOT/packaging/systemd/$TRAY_UNIT" "@ROOT@" "$root_sd" "$TRAY_UNIT_DST"
         systemctl --user daemon-reload
         systemctl --user enable "$UNIT"
         have_tray && systemctl --user enable "$TRAY_UNIT"

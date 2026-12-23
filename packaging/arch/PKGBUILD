@@ -8,12 +8,27 @@ pkgdesc="Parsec host on Linux: the official Windows app under Wine plus a compat
 arch=('x86_64')
 url="https://github.com/quadrinex/parsec-for-linux"
 license=('MIT' 'LGPL-2.1-or-later')
-depends=('libva' 'libei' 'pipewire' 'wayland' 'systemd-libs' 'libxcb' 'lib32-vulkan-icd-loader' 'lib32-mesa' 'lib32-libpipewire' 'curl' 'python')
+provides=('parsec-for-linux')
+conflicts=('parsec-for-linux')
+depends=('libva' 'libei' 'pipewire' 'wayland' 'systemd-libs' 'libxcb'
+         'lib32-vulkan-icd-loader' 'lib32-mesa' 'lib32-libpipewire'
+         'curl' 'python' 'xorg-xrandr' 'wl-clipboard' 'qt6-tools')
 makedepends=('git' 'gcc' 'make' 'mingw-w64-gcc' 'x264')
 optdepends=('pyside6: tray icon and settings window'
-            'x264: fallback software encoding')
+            'x264: fallback software encoding'
+            'mingw-w64-gcc: required by runtime/setup-prefix.sh to build wine-plh'
+            'gcc: required by runtime/setup-prefix.sh to build wine-plh'
+            'make: required by runtime/setup-prefix.sh to build wine-plh'
+            'patch: required by runtime/setup-prefix.sh to build wine-plh'
+            'flex: required by runtime/setup-prefix.sh to build wine-plh'
+            'bison: required by runtime/setup-prefix.sh to build wine-plh')
 source=("parsec-for-linux::git+file://${startdir}/../..")
 sha256sums=('SKIP')
+
+pkgver() {
+  cd "$srcdir/parsec-for-linux"
+  printf "0.1.0.r%s.g%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
 
 build() {
   cd "$srcdir/parsec-for-linux"

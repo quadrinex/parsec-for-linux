@@ -7,6 +7,7 @@ One instance per session: a second call hands its request (open the settings) to
 and exits. The tray only reads the host state through `parsec-linux-host status` and starts
 `parsec-linux-host` commands; the host runs without it. Needs PySide6.
 """
+import getpass
 import os
 import sys
 from pathlib import Path
@@ -42,9 +43,17 @@ OPTIONAL = {
     "plh-clipd": "PLH_ENABLE_CLIPBOARD",
     "plh-clipsync": "PLH_ENABLE_CLIPBOARD",
 }
-COLORS = {"stopped": "#8a8a8a", "degraded": "#f67400", "ready": "#3daee9", "connected": "#27ae60", "unknown": "#8a8a8a"}
+COLORS = {
+    "stopped": "#8a8a8a",
+    "blocked": "#da4453",
+    "degraded": "#f67400",
+    "ready": "#3daee9",
+    "connected": "#27ae60",
+    "unknown": "#8a8a8a",
+}
 TEXT = {
     "stopped": "host stopped",
+    "blocked": "host blocked (crash counter)",
     "degraded": "host running, some components stopped",
     "ready": "host running, no client",
     "connected": "client connected",
@@ -53,26 +62,31 @@ TEXT = {
 
 
 def parse_status(text):
-    """`parsec-linux-host status` output -> ({component: running?}, client_connected?)."""
+    """`parsec-linux-host status` output -> ({component: running?|'blocked'}, client_connected?)."""
     comp, client = {}, False
     for line in text.splitlines():
-        parts = line.split()
+        parts = line.split(None, 1)
         if len(parts) != 2:
             continue
-        if parts[0] == "client":
-            client = parts[1] == "connected"
+        name, val = parts[0], parts[1].strip()
+        if name == "client":
+            client = val == "connected"
+        elif val.startswith("blocked"):
+            comp[name] = "blocked"
         else:
-            comp[parts[0]] = parts[1] == "running"
+            comp[name] = val == "running"
     return comp, client
 
 
 def overall(comp, client, enabled):
     if not comp:
         return "unknown"
+    if comp.get("parsecd") == "blocked":
+        return "blocked"
     if not comp.get("parsecd"):
         return "stopped"
     wanted = [n for n, _l in COMPONENTS if enabled.get(OPTIONAL.get(n, ""), "1") == "1"]
-    if any(not comp.get(n) for n in wanted):
+    if any(comp.get(n) is not True for n in wanted):
         return "degraded"
     return "connected" if client else "ready"
 
@@ -80,13 +94,27 @@ def overall(comp, client, enabled):
 def base_pixmap(size=64):
     # The theme lookup misses the user's own icon directory when started from a service.
     data_home = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
-    for path in (f"{data_home}/icons/hicolor/256x256/apps/{ICON_NAME}.png",
-                 f"/usr/share/icons/hicolor/256x256/apps/{ICON_NAME}.png"):
+    candidates = []
+    for root in (f"{data_home}/icons/hicolor", "/usr/share/icons/hicolor"):
+        for dim in ("256x256", "128x128", "64x64", "48x48", "32x32"):
+            candidates.append(f"{root}/{dim}/apps/{ICON_NAME}.png")
+        candidates.append(f"{root}/scalable/apps/{ICON_NAME}.svg")
+    for path in candidates:
         if os.path.exists(path):
-            return QPixmap(path).scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            if path.endswith(".svg"):
+                ic = QIcon(path)
+                pm = ic.pixmap(size, size) if not ic.isNull() else QPixmap()
+            else:
+                pm = QPixmap(path)
+                if not pm.isNull():
+                    pm = pm.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            if not pm.isNull():
+                return pm
     icon = QIcon.fromTheme(ICON_NAME)
     if not icon.isNull():
-        return icon.pixmap(size, size)
+        pm = icon.pixmap(size, size)
+        if not pm.isNull():
+            return pm
     pm = QPixmap(size, size)
     pm.fill(Qt.transparent)
     p = QPainter(pm)
@@ -173,7 +201,7 @@ class Settings(QDialog):
             v.addWidget(lab)
         h = QHBoxLayout()
         b = QPushButton("Open logs folder")
-        b.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(plhconfig.traces_dir()))))
+        b.clicked.connect(self.open_traces_dir)
         h.addWidget(b)
         b = QPushButton("Open Parsec log")
         b.clicked.connect(self.open_parsec_log)
@@ -200,8 +228,28 @@ class Settings(QDialog):
         lay.addWidget(self.note)
         self.refresh()
 
+    def reload_config(self):
+        vals = plhconfig.effective()
+        for key, c in self.checks.items():
+            v = vals[key]
+            if isinstance(c, QComboBox):
+                if c.findText(v) < 0:
+                    c.insertItem(0, v)
+                c.setCurrentText(v)
+            else:
+                c.setChecked(v == "1")
+        self.note.clear()
+
+    def open_traces_dir(self):
+        d = plhconfig.traces_dir()
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(d)))
+
     def open_parsec_log(self):
-        user = os.environ.get("USER", "")
+        user = os.environ.get("USER") or getpass.getuser()
         log = plhconfig.data_dir() / "prefix/drive_c/users" / user / "AppData/Roaming/Parsec/log.txt"
         if log.exists():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(log)))
@@ -228,6 +276,8 @@ class Settings(QDialog):
             up = self.tray.components.get(name)
             if up is None:
                 txt = "-"
+            elif up == "blocked":
+                txt = '<span style="color:#da4453">●</span> blocked (crash counter)'
             else:
                 col = "#27ae60" if up else "#8a8a8a"
                 txt = f'<span style="color:{col}">●</span> {"running" if up else "stopped"}'
@@ -242,6 +292,9 @@ class Tray:
         self.client = False
         self.settings = None
         self.proc = None
+        self.stop_proc = None
+        self.stop_timer = None
+        self.stopping = False
         self.first = True
 
         self.tray = QSystemTrayIcon(status_icon("unknown"))
@@ -260,6 +313,10 @@ class Tray:
         self.tray.activated.connect(self.activated)
         self.tray.show()
 
+        self.poll_watchdog = QTimer()
+        self.poll_watchdog.setSingleShot(True)
+        self.poll_watchdog.timeout.connect(self.poll_timeout)
+
         self.timer = QTimer()
         self.timer.timeout.connect(self.poll)
         self.timer.start(3000)
@@ -270,33 +327,57 @@ class Tray:
         self.retry.start(5000)
 
     def ensure_visible(self):
-        if not self.tray.isVisible() or not QSystemTrayIcon.isSystemTrayAvailable():
-            self.tray.hide()
-            self.tray.show()
+        if self.tray.isVisible() and QSystemTrayIcon.isSystemTrayAvailable():
+            self.retry.stop()
+            return
+        self.tray.hide()
+        self.tray.show()
 
     def activated(self, reason):
         if reason == QSystemTrayIcon.Trigger:
             run_host("open")
 
     def poll(self):
-        if self.proc is not None:
+        if self.proc is not None or self.stopping:
             return
-        self.proc = QProcess()
-        self.proc.finished.connect(self.polled)
-        self.proc.start(HOST, ["status"])
+        proc = QProcess()
+        self.proc = proc
+        proc.finished.connect(lambda _c, _s, p=proc: self.polled(p))
+        proc.errorOccurred.connect(lambda _e, p=proc: self.poll_failed(p))
+        self.poll_watchdog.start(15000)
+        proc.start(HOST, ["status"])
 
-    def polled(self):
-        text = bytes(self.proc.readAllStandardOutput()).decode(errors="replace")
-        self.proc.deleteLater()
+    def poll_timeout(self):
+        if self.proc is not None:
+            p = self.proc
+            self.proc = None
+            p.kill()
+            p.deleteLater()
+
+    def poll_failed(self, proc):
+        if proc is not self.proc:
+            return
+        self.poll_watchdog.stop()
         self.proc = None
+        proc.deleteLater()
+
+    def polled(self, proc):
+        if proc is not self.proc:
+            return
+        self.poll_watchdog.stop()
+        text = bytes(proc.readAllStandardOutput()).decode(errors="replace")
+        self.proc = None
+        proc.deleteLater()
         comp, client = parse_status(text)
         enabled = plhconfig.effective()
         state = overall(comp, client, enabled)
-        if not self.first and client != self.client and state != "unknown":
-            self.tray.showMessage("Parsec", "A client connected." if client else "The client disconnected.",
-                                  QSystemTrayIcon.Information, 4000)
-        self.first = False
-        self.client, self.components = client, comp
+        if state != "unknown":
+            if not self.first and client != self.client:
+                self.tray.showMessage("Parsec", "A client connected." if client else "The client disconnected.",
+                                      QSystemTrayIcon.Information, 4000)
+            self.first = False
+            self.client = client
+        self.components = comp
         if state != self.state:
             self.state = state
             self.tray.setIcon(status_icon(state))
@@ -308,6 +389,7 @@ class Tray:
     def show_settings(self):
         if self.settings is None:
             self.settings = Settings(self)
+        self.settings.reload_config()
         self.settings.refresh()
         self.settings.show()
         self.settings.raise_()
@@ -326,13 +408,47 @@ class Tray:
             run_host("restart")
 
     def quit(self):
+        if self.stopping:
+            return
         if not self.confirm_cut("Stopping the host"):
             return
+        self.stopping = True
+        self.timer.stop()
+        self.retry.stop()
+        self.poll_watchdog.stop()
+        if self.proc is not None:
+            self.proc.kill()
+            self.proc.deleteLater()
+            self.proc = None
+        self.title.setText("Parsec: stopping...")
+        self.tray.setToolTip("Parsec: stopping...")
+
+        done = False
+
+        def finish():
+            nonlocal done
+            if done:
+                return
+            done = True
+            if self.stop_timer is not None:
+                self.stop_timer.stop()
+            if self.stop_proc is not None:
+                if self.stop_proc.state() != QProcess.NotRunning:
+                    self.stop_proc.kill()
+                self.stop_proc.deleteLater()
+                self.stop_proc = None
+            self.tray.hide()
+            self.app.quit()
+
         p = QProcess()
+        self.stop_proc = p
+        self.stop_timer = QTimer()
+        self.stop_timer.setSingleShot(True)
+        self.stop_timer.timeout.connect(finish)
+        p.finished.connect(lambda _c, _s: finish())
+        p.errorOccurred.connect(lambda _e: finish())
+        self.stop_timer.start(30000)
         p.start(HOST, ["stop"])
-        p.waitForFinished(30000)
-        self.tray.hide()
-        self.app.quit()
 
     def handle(self, cmd):
         if cmd == "settings":
@@ -347,26 +463,45 @@ def main():
     app.setDesktopFileName(ICON_NAME)
     app.setQuitOnLastWindowClosed(False)
 
-    name = f"parsec-tray-{os.getuid()}"
-    sock = QLocalSocket()
-    sock.connectToServer(name)
-    if sock.waitForConnected(500):
-        sock.write(b"settings" if "--settings" in args else b"ping")
-        sock.waitForBytesWritten(500)
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    if os.path.isdir(runtime_dir) and os.access(runtime_dir, os.W_OK):
+        name = os.path.join(runtime_dir, f"parsec-tray-{os.getuid()}")
+    else:
+        name = f"parsec-tray-{os.getuid()}"
+
+    def send_to_existing():
+        sock = QLocalSocket()
+        sock.connectToServer(name)
+        if sock.waitForConnected(500):
+            sock.write(b"settings" if "--settings" in args else b"ping")
+            sock.waitForBytesWritten(500)
+            sock.disconnectFromServer()
+            return True
+        return False
+
+    if send_to_existing():
         return 0
-    QLocalServer.removeServer(name)
     server = QLocalServer()
+    server.setSocketOptions(QLocalServer.UserAccessOption)
     if not server.listen(name):
-        sys.stderr.write(f"parsec-tray: cannot listen on {name}\n")
-        return 1
+        if send_to_existing():
+            return 0
+        QLocalServer.removeServer(name)
+        if not server.listen(name):
+            sys.stderr.write(f"parsec-tray: cannot listen on {name}\n")
+            return 1
 
     tray = Tray(app)
 
     def on_conn():
-        c = server.nextPendingConnection()
-        c.waitForReadyRead(500)
-        tray.handle(bytes(c.readAll()).decode(errors="replace"))
-        c.disconnectFromServer()
+        while server.hasPendingConnections():
+            c = server.nextPendingConnection()
+            if c is None:
+                continue
+            c.waitForReadyRead(500)
+            tray.handle(bytes(c.readAll()).decode(errors="replace"))
+            c.disconnectFromServer()
+            c.deleteLater()
 
     server.newConnection.connect(on_conn)
     if "--settings" in args:

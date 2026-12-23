@@ -1,13 +1,13 @@
 [Unit]
 Description=Parsec host under Wine
-After=graphical-session.target pipewire.service
+After=graphical-session.target pipewire.service pipewire-pulse.service wireplumber.service
 PartOf=graphical-session.target
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=@ROOT@/bin/parsec-linux-host start
-ExecStop=@ROOT@/bin/parsec-linux-host stop
+ExecStart="@ROOT@/bin/parsec-linux-host" start
+ExecStop="@ROOT@/bin/parsec-linux-host" stop
 
 [Install]
 WantedBy=graphical-session.target
