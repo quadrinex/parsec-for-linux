@@ -28,11 +28,13 @@
 #include <stdint.h>
 
 enum plh_msg_type_encode {
-    PLH_MSG_ENC_CAPS     = 0x0201, /* C->D empty; reply plh_enc_caps_reply */
-    PLH_MSG_ENC_OPEN     = 0x0202, /* C->D plh_enc_open; reply plh_enc_open_reply */
-    PLH_MSG_ENC_FRAME    = 0x0203, /* C->D plh_enc_frame; reply plh_enc_frame_reply */
-    PLH_MSG_ENC_RECONFIG = 0x0204, /* C->D plh_enc_reconfig; empty reply */
-    PLH_MSG_ENC_CLOSE    = 0x0205, /* C->D plh_enc_session_ref; empty reply */
+    PLH_MSG_ENC_CAPS        = 0x0201, /* C->D empty; reply plh_enc_caps_reply */
+    PLH_MSG_ENC_OPEN        = 0x0202, /* C->D plh_enc_open; reply plh_enc_open_reply */
+    PLH_MSG_ENC_FRAME       = 0x0203, /* C->D plh_enc_frame; reply plh_enc_frame_reply */
+    PLH_MSG_ENC_RECONFIG    = 0x0204, /* C->D plh_enc_reconfig; empty reply */
+    PLH_MSG_ENC_CLOSE       = 0x0205, /* C->D plh_enc_session_ref; empty reply */
+    PLH_MSG_ENC_RECONFIG_EX = 0x0206, /* C->D plh_enc_reconfig_ex; empty reply */
+    PLH_MSG_ENC_EXTRADATA   = 0x0207, /* C->D plh_enc_session_ref; reply raw SPS/PPS (or VPS/SPS/PPS) bytes */
 };
 
 enum plh_enc_codec_id { PLH_ENC_CODEC_H264 = 0, PLH_ENC_CODEC_HEVC = 1, PLH_ENC_CODEC_AV1 = 2 };
@@ -52,18 +54,18 @@ struct plh_enc_caps_reply {
 PLH_STATIC_ASSERT(sizeof(struct plh_enc_caps_reply) == 200, "enc_caps_reply");
 
 struct plh_enc_open {
-    uint32_t codec;                  /* plh_enc_codec_id */
+    uint32_t codec;                  /* plh_enc_codec_id (H264 or HEVC) */
     uint32_t profile;                /* profile_idc (66/77/100; HEVC 1); 0 = default */
-    uint32_t width, height;          /* encoded size */
-    uint32_t fps_num, fps_den;
-    uint32_t rc;                     /* plh_enc_rc_id */
+    uint32_t width, height;          /* encoded size (16..16384) */
+    uint32_t fps_num, fps_den;       /* 0 = default (60/1); <= 65535 */
+    uint32_t rc;                     /* plh_enc_rc_id (CQP/CBR/VBR) */
     uint32_t bitrate, peak_bitrate, vbv_size;
-    uint32_t qp_i, qp_p, min_qp, max_qp;
-    uint32_t idr_period;             /* 0 = infini */
+    uint32_t qp_i, qp_p, min_qp, max_qp; /* 0..51; min_qp <= max_qp when both set */
+    uint32_t idr_period;             /* 0 = infinite */
     int32_t  quality;                /* -1 default, 0 speed, 1 balanced, 2 quality */
     uint32_t full_range;
     uint32_t in_format;              /* plh_pixel_format of the slots */
-    uint32_t in_slot_count;          /* 0 = 2 */
+    uint32_t in_slot_count;          /* 0 = 2, clamped to 4 */
     uint32_t reserved;
 };
 PLH_STATIC_ASSERT(sizeof(struct plh_enc_open) == 80, "enc_open");
@@ -92,7 +94,7 @@ struct plh_enc_frame {
     uint32_t source;                 /* plh_enc_source */
     uint32_t slot;
     uint32_t flags;                  /* PLH_ENC_FRAME_F_* */
-    uint32_t width, height;          /* actual pixel size of the slot (<= session) */
+    uint32_t width, height;          /* actual pixel size of the slot (must match session) */
     uint32_t stride;                 /* bytes per line (Y plane for NV12) */
     uint32_t format;                 /* plh_pixel_format */
     uint64_t uv_offset;              /* NV12: offset of the UV plane in the slot (same stride) */
@@ -117,11 +119,26 @@ struct plh_enc_reconfig {
     uint32_t bitrate, peak_bitrate;  /* 0 = unchanged */
     uint32_t reserved;
 };
+PLH_STATIC_ASSERT(sizeof(struct plh_enc_reconfig) == 16, "enc_reconfig");
+
+#define PLH_ENC_RECFG_BITRATE  0x1u
+#define PLH_ENC_RECFG_FPS      0x2u
+#define PLH_ENC_RECFG_QP       0x4u
+
+struct plh_enc_reconfig_ex {
+    uint32_t session_id;
+    uint32_t flags;                  /* PLH_ENC_RECFG_* */
+    uint32_t bitrate, peak_bitrate;  /* 0 = unchanged */
+    uint32_t fps_num, fps_den;       /* active when PLH_ENC_RECFG_FPS */
+    uint32_t qp_i, qp_p;             /* active when PLH_ENC_RECFG_QP (0..51) */
+};
+PLH_STATIC_ASSERT(sizeof(struct plh_enc_reconfig_ex) == 32, "enc_reconfig_ex");
 
 struct plh_enc_session_ref {
     uint32_t session_id;
     uint32_t reserved;
 };
+PLH_STATIC_ASSERT(sizeof(struct plh_enc_session_ref) == 8, "enc_session_ref");
 
 #define PLH_ENC_SHM_MAGIC 0x434e4548u /* "HENC" */
 struct plh_enc_shm_header {
@@ -129,5 +146,6 @@ struct plh_enc_shm_header {
     uint32_t width, height, in_format, in_slot_count;
     uint64_t in_offset, in_slot_size, out_offset, out_size;
 };
+PLH_STATIC_ASSERT(sizeof(struct plh_enc_shm_header) == 56, "enc_shm_header");
 
 #endif /* PLH_PROTO_ENCODE_H */

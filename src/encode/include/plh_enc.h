@@ -107,8 +107,14 @@ void plh_enc_release_surface(plh_encoder *e, plh_surface *s);
 int  plh_enc_encode(plh_encoder *e, plh_surface *in, uint64_t pts,
                     unsigned flags, plh_packet *out);
 
-/* Bitrate change on the fly (takes effect on the next frame). */
+/* Bitrate / FPS / QP changes on the fly (take effect on the next frame). */
 int  plh_enc_set_bitrate(plh_encoder *e, uint32_t bitrate, uint32_t peak_bitrate);
+int  plh_enc_set_fps(plh_encoder *e, uint32_t fps_num, uint32_t fps_den);
+int  plh_enc_set_qp(plh_encoder *e, uint32_t qp_i, uint32_t qp_p);
+
+/* Sequence parameter headers (Annex B SPS+PPS or VPS+SPS+PPS).
+ * Returns byte length >= 0, or < 0 on error/unsupported. If buf == NULL, returns required length. */
+int  plh_enc_get_extradata(plh_encoder *e, uint8_t *buf, size_t cap);
 
 const char *plh_enc_backend_name(const plh_encoder *e);
 const char *plh_enc_last_error(const plh_encoder *e);

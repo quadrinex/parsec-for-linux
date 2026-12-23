@@ -49,13 +49,14 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "-b")) { br = (uint32_t)strtoul(v, NULL, 0); i++; }
         else if (!strcmp(a, "-o")) { out = v; i++; }
         else if (!strcmp(a, "-r")) reconf = 1;
-        else { fprintf(stderr, "option inconnue %s\n", a); return 2; }
+        else { fprintf(stderr, "unknown option %s\n", a); return 2; }
     }
+    if (n == 0) { fprintf(stderr, "frames (-n) must be > 0\n"); return 2; }
     int nv12 = !strcmp(fmt, "nv12");
     struct plh_conn *c;
     struct plh_hello_reply hr;
     int st = plh_conn_open(&c, PLH_CLIENT_ENCODER, "plh-enctest", &hr);
-    if (st) { printf("ERROR connexion : %d\n", st); return 1; }
+    if (st) { printf("ERROR connection: %d\n", st); return 1; }
     printf("connected (%s), services 0x%x\n", plh_conn_is_tcp(c) ? "tcp" : "unix", hr.services);
 
     struct plh_enc_caps_reply caps;
@@ -75,7 +76,9 @@ int main(int argc, char **argv)
     st = plh_conn_request(c, PLH_MSG_ENC_OPEN, &o, sizeof o, &orp, sizeof orp, &len, 5000);
     if (st) {
         struct plh_error *e = (struct plh_error *)&orp;
-        printf("ERROR open : %d %s\n", st, len >= sizeof *e ? e->message : "");
+        size_t mlen = len > 8 ? len - 8 : 0;
+        if (mlen > sizeof e->message) mlen = sizeof e->message;
+        printf("ERROR open: %d %.*s\n", st, (int)mlen, mlen ? e->message : "");
         return 1;
     }
     printf("session %u shm=%s slots=%u stride=%u backend=%s\n", orp.session_id, orp.shm_name,
@@ -84,7 +87,9 @@ int main(int argc, char **argv)
     if (plh_shm_map(&m, orp.shm_name, orp.shm_size)) { printf("ERROR shm_map\n"); return 1; }
 
     FILE *fo = out ? fopen(out, "wb") : NULL;
+    if (out && !fo) { printf("ERROR fopen %s\n", out); plh_shm_unmap(&m); plh_conn_close(c); return 1; }
     uint64_t *lat = calloc(n, sizeof *lat), bytes = 0;
+    if (!lat) { printf("ERROR oom\n"); if (fo) fclose(fo); plh_shm_unmap(&m); plh_conn_close(c); return 1; }
     char keys[1024] = "";
     for (uint32_t f = 0; f < n; f++) {
         uint32_t slot = f % orp.in_slot_count;
@@ -118,7 +123,13 @@ int main(int argc, char **argv)
         lat[f] = plh_client_now_ns() - t0;
         if (st) {
             struct plh_error *e = (struct plh_error *)&rr;
-            printf("ERROR frame %u : %d %s\n", f, st, len >= 8 ? e->message : "");
+            size_t mlen = len > 8 ? len - 8 : 0;
+            if (mlen > sizeof rr - 8) mlen = sizeof rr - 8;
+            printf("ERROR frame %u: %d %.*s\n", f, st, (int)mlen, mlen ? e->message : "");
+            free(lat);
+            if (fo) fclose(fo);
+            plh_shm_unmap(&m);
+            plh_conn_close(c);
             return 1;
         }
         if (rr.pts != fr.pts || rr.frame_index != f) { printf("ERROR pts/index\n"); return 1; }
@@ -135,6 +146,7 @@ int main(int argc, char **argv)
     qsort(lat, n, sizeof *lat, cmp);
     printf("RESULT frames=%u keys=%s bytes=%llu lat_p50_ms=%.3f lat_max_ms=%.3f close=%d\n", n, keys,
            (unsigned long long)bytes, lat[n / 2] / 1e6, lat[n - 1] / 1e6, st);
+    free(lat);
     plh_shm_unmap(&m);
     plh_conn_close(c);
     return st ? 1 : 0;

@@ -56,7 +56,9 @@ int main(int argc, char **argv)
     ID3D11Texture2D *tex = nullptr; hr = dev->CreateTexture2D(&d, NULL, &tex);
     if (FAILED(hr)) { printf("CreateTexture2D 0x%lx\n", (unsigned long)hr); return 1; }
     std::vector<uint8_t> px((size_t)W * H * 3 / 2 * (nv12 ? 1 : 3));   /* enough for NV12 (1.5 B/px) and BGRA (4 B/px) */
-    FILE *out = fopen(argv[3], "wb"); int got = 0, idrs = 0;
+    FILE *out = fopen(argv[3], "wb");
+    if (!out) { printf("fopen %s failed\n", argv[3]); tex->Release(); return 1; }
+    int got = 0, idrs = 0;
     for (int i = 0; i < N + 1; i++) {
         if (i < N) {
             if (nv12) {
@@ -77,7 +79,13 @@ int main(int argc, char **argv)
         for (;;) {
             AMFData *o = nullptr; r = enc->QueryOutput(&o);
             if (r != AMF_OK || !o) break;
-            AMFBuffer *b = nullptr; o->QueryInterface(AMFBuffer::IID(), (void **)&b);
+            AMFBuffer *b = nullptr;
+            if (o->QueryInterface(AMFBuffer::IID(), (void **)&b) != AMF_OK || !b) {
+                puts("QueryInterface(AMFBuffer) failed");
+                o->Release();
+                fclose(out);
+                return 1;
+            }
             AMFVariantStruct t; memset(&t, 0, sizeof t);
             o->GetProperty(hevc ? AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE : AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE, &t);
             if (t.type == AMF_VARIANT_INT64 && t.int64Value == 0) { idrs++; printf("IDR in output #%d\n", got); }

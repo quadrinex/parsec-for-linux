@@ -134,6 +134,7 @@ int main(int argc, char **argv)
         default: die("unknown option");
         }
     }
+    if (frames <= 0 || p.fps_num == 0) die("--frames and --fps must be > 0");
     const char *devpath = device ? device : "/dev/dri/renderD128";
 
     char err[256];
@@ -156,7 +157,6 @@ int main(int argc, char **argv)
     VADisplay sdpy = NULL;
     int sfd = -1;
     VASurfaceID ssurf[NBUF];
-    uint8_t *ybuf = NULL, *uvbuf = NULL;
     const char *srcdesc = src;
     char descbuf[128];
 
@@ -219,8 +219,6 @@ int main(int argc, char **argv)
         if (!sdpy || vaInitialize(sdpy, &a, &b) != VA_STATUS_SUCCESS) die("va source");
         if (vaCreateSurfaces(sdpy, VA_RT_FORMAT_YUV420, W, H, ssurf, NBUF, NULL, 0) != VA_STATUS_SUCCESS)
             die("source surfaces");
-        ybuf = malloc((size_t)W * H);
-        uvbuf = malloc((size_t)W * H / 2);
         for (int i = 0; i < NBUF; i++) {
             VADRMPRIMESurfaceDescriptor x;
             if (vaExportSurfaceHandle(sdpy, ssurf[i], VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
@@ -241,6 +239,7 @@ int main(int argc, char **argv)
                 d.pitch[pl] = x.layers[0].pitch[pl];
             }
             surf[i] = plh_enc_import_dmabuf(enc, &d);
+            for (uint32_t o = 0; o < x.num_objects; o++) close(x.objects[o].fd);
             if (!surf[i]) { fprintf(stderr, "encbench: %s\n", plh_enc_last_error(enc)); return 3; }
             snprintf(descbuf, sizeof descbuf, "nv12 dmabuf (VA export, modifier 0x%llx)",
                      (unsigned long long)d.modifier);
@@ -283,9 +282,12 @@ int main(int argc, char **argv)
             gbm_bo_unmap(bo[k], md);
         } else if (sdpy) {
             VAImage img;
-            void *m;
+            void *m = NULL;
             if (vaDeriveImage(sdpy, ssurf[k], &img) != VA_STATUS_SUCCESS) die("derive image");
-            vaMapBuffer(sdpy, img.buf, &m);
+            if (vaMapBuffer(sdpy, img.buf, &m) != VA_STATUS_SUCCESS) {
+                vaDestroyImage(sdpy, img.image_id);
+                die("vaMapBuffer");
+            }
             bgrx_to_nv12(pix, sstride, W, H, (uint8_t *)m + img.offsets[0], img.pitches[0],
                          (uint8_t *)m + img.offsets[1], img.pitches[1]);
             vaUnmapBuffer(sdpy, img.buf);
@@ -342,6 +344,6 @@ int main(int argc, char **argv)
     if (sdpy) { vaDestroySurfaces(sdpy, ssurf, NBUF); vaTerminate(sdpy); close(sfd); }
     if (fo) fclose(fo);
     if (fd) fclose(fd);
-    free(pix); free(lat); free(s); free(ybuf); free(uvbuf);
+    free(pix); free(lat); free(s);
     return 0;
 }

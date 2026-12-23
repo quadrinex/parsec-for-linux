@@ -1,21 +1,24 @@
 /*
  * amfrt64.dll (PE, mingw-w64) — implementation of the PUBLIC AMF API (SDK v1.5.3, MIT, headers
  * vendored in third_party/amf) on top of plh-bridge's encode service 0x02 (N3).
- * Owner: encodeur.  Unknown components/properties return a clean AMF error and are
- * logged (PLH_AMF_LOG, default Z:\tmp\plh-encodeur\amf.log).
+ * Owner: encodeur. Unknown components/properties return a clean AMF error.
+ * Optional debug logging is enabled when PLH_AMF_LOG is set in the environment.
  *
  * Pixel path: D3D11 texture -> staging copy -> shm slot -> ENC_FRAME -> packet -> AMFBuffer.
  */
 #include <windows.h>
 #include <d3d11.h>
 #include <atomic>
-#include <cstdio>
+#include <climits>
 #include <cstdarg>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <map>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../third_party/amf/core/Factory.h"
@@ -33,7 +36,7 @@
 
 using namespace amf;
 
-/* ------------------------------------------------------------------ journal */
+/* ------------------------------------------------------------------ log */
 static std::mutex g_logmu;
 static void alog(const char *fmt, ...)
 {
@@ -42,8 +45,7 @@ static void alog(const char *fmt, ...)
     if (!tried) {
         tried = true;
         const char *p = getenv("PLH_AMF_LOG");
-        if (!p) { CreateDirectoryA("Z:\\tmp\\plh-encodeur", NULL); p = "Z:\\tmp\\plh-encodeur\\amf.log"; }
-        f = fopen(p, "a");
+        if (p && *p) f = fopen(p, "a");
     }
     if (!f) return;
     fprintf(f, "[%lu %lu] ", (unsigned long)GetCurrentProcessId(), (unsigned long)GetTickCount());
@@ -74,37 +76,142 @@ static std::string vstr(const AMFVariantStruct *v)
 }
 static bool same_iid(const AMFGuid &a, const AMFGuid &b) { return memcmp(&a, &b, sizeof a) == 0; }
 
+static const GUID PLH_CAP_FRAME_TAG_GUID = PLH_CAP_FRAME_TAG_GUID_INIT;
+
+static bool direct_capture_enabled()
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("PLH_AMF_DIRECT_CAPTURE");
+        cached = (e && !strcmp(e, "0")) ? 0 : 1;
+    }
+    return cached != 0;
+}
+
+static AMFVariantStruct make_i64(amf_int64 v)
+{
+    AMFVariantStruct s; AMFVariantInit(&s);
+    s.type = AMF_VARIANT_INT64; s.int64Value = v;
+    return s;
+}
+
+static AMFVariantStruct make_bool(amf_bool v)
+{
+    AMFVariantStruct s; AMFVariantInit(&s);
+    s.type = AMF_VARIANT_BOOL; s.boolValue = v;
+    return s;
+}
+
 /* ---------------------------------------------------------- property storage */
-struct PVal { AMFVariantStruct v; std::wstring ws; };
+struct PVal {
+    AMFVariantStruct v;
+    PVal() { AMFVariantInit(&v); }
+    ~PVal() { AMFVariantClear(&v); }
+    PVal(const PVal &o) { AMFVariantInit(&v); AMFVariantCopy(&v, &o.v); }
+    PVal &operator=(const PVal &o)
+    {
+        if (this != &o) {
+            AMFVariantStruct tmp; AMFVariantInit(&tmp);
+            AMFVariantCopy(&tmp, &o.v);
+            AMFVariantClear(&v);
+            v = tmp;
+        }
+        return *this;
+    }
+    PVal(PVal &&o) noexcept : v(o.v) { AMFVariantInit(&o.v); }
+    PVal &operator=(PVal &&o) noexcept
+    {
+        if (this != &o) { AMFVariantClear(&v); v = o.v; AMFVariantInit(&o.v); }
+        return *this;
+    }
+};
+
 struct Props {
     std::map<std::wstring, PVal> m;
-    std::mutex mu;
+    mutable std::mutex mu;
+
     AMF_RESULT set(const wchar_t *n, const AMFVariantStruct &val)
     {
         if (!n) return AMF_INVALID_POINTER;
-        std::lock_guard<std::mutex> l(mu);
-        PVal &p = m[n];
-        p.v = val;
-        if (val.type == AMF_VARIANT_WSTRING) { p.ws = val.wstringValue ? val.wstringValue : L""; p.v.wstringValue = (wchar_t *)p.ws.c_str(); }
-        else if (val.type == AMF_VARIANT_STRING) { p.ws.clear(); p.v.type = AMF_VARIANT_EMPTY; }
-        if (val.type == AMF_VARIANT_INTERFACE && val.pInterface) val.pInterface->Acquire();
+        AMFVariantStruct src = val;
+        if (src.type == AMF_VARIANT_STRING && !src.stringValue) src.stringValue = const_cast<char *>("");
+        else if (src.type == AMF_VARIANT_WSTRING && !src.wstringValue) src.wstringValue = const_cast<wchar_t *>(L"");
+
+        AMFVariantStruct tmp;
+        AMFVariantInit(&tmp);
+        AMF_RESULT r = AMFVariantCopy(&tmp, &src);
+        if (r != AMF_OK) return r;
+
+        AMFVariantStruct old;
+        AMFVariantInit(&old);
+        {
+            std::lock_guard<std::mutex> l(mu);
+            PVal &p = m[n];
+            old = p.v;
+            p.v = tmp;
+        }
+        AMFVariantClear(&old);
         return AMF_OK;
     }
-    AMF_RESULT get(const wchar_t *n, AMFVariantStruct *out)
+    AMF_RESULT get(const wchar_t *n, AMFVariantStruct *out) const
     {
         if (!n || !out) return AMF_INVALID_POINTER;
         std::lock_guard<std::mutex> l(mu);
         auto it = m.find(n);
         if (it == m.end()) return AMF_NOT_FOUND;
-        *out = it->second.v;
-        return AMF_OK;
+        return AMFVariantCopy(out, &it->second.v);
     }
-    bool geti(const wchar_t *n, int64_t *o)
+    bool has(const wchar_t *n) const
     {
-        AMFVariantStruct v; if (get(n, &v) != AMF_OK) return false;
-        if (v.type == AMF_VARIANT_INT64) *o = v.int64Value; else if (v.type == AMF_VARIANT_BOOL) *o = v.boolValue;
+        if (!n) return false;
+        std::lock_guard<std::mutex> l(mu);
+        return m.find(n) != m.end();
+    }
+    bool geti(const wchar_t *n, int64_t *o) const
+    {
+        if (!n || !o) return false;
+        std::lock_guard<std::mutex> l(mu);
+        auto it = m.find(n);
+        if (it == m.end()) return false;
+        const AMFVariantStruct &v = it->second.v;
+        if (v.type == AMF_VARIANT_INT64) *o = v.int64Value;
+        else if (v.type == AMF_VARIANT_BOOL) *o = v.boolValue ? 1 : 0;
         else return false;
         return true;
+    }
+    amf_size count() const
+    {
+        std::lock_guard<std::mutex> l(mu);
+        return m.size();
+    }
+    AMF_RESULT get_at(amf_size i, wchar_t *name, amf_size ns, AMFVariantStruct *out) const
+    {
+        std::lock_guard<std::mutex> l(mu);
+        if (i >= m.size()) return AMF_OUT_OF_RANGE;
+        auto it = m.begin();
+        std::advance(it, i);
+        if (name && ns) {
+            wcsncpy(name, it->first.c_str(), ns - 1);
+            name[ns - 1] = 0;
+        }
+        if (out) return AMFVariantCopy(out, &it->second.v);
+        return AMF_OK;
+    }
+    void clear()
+    {
+        std::map<std::wstring, PVal> old;
+        {
+            std::lock_guard<std::mutex> l(mu);
+            old.swap(m);
+        }
+    }
+    std::vector<std::pair<std::wstring, PVal>> snapshot() const
+    {
+        std::lock_guard<std::mutex> l(mu);
+        std::vector<std::pair<std::wstring, PVal>> snap;
+        snap.reserve(m.size());
+        for (const auto &kv : m) snap.emplace_back(kv.first, kv.second);
+        return snap;
     }
 };
 
@@ -116,16 +223,25 @@ struct Props {
 #define AMF_PS_IMPL() \
     Props props_; \
     AMF_RESULT AMF_STD_CALL SetProperty(const wchar_t *n, AMFVariantStruct v) override { return OnSet(n, v); } \
-    AMF_RESULT AMF_STD_CALL GetProperty(const wchar_t *n, AMFVariantStruct *v) const override { return const_cast<Props &>(props_).get(n, v); } \
-    amf_bool AMF_STD_CALL HasProperty(const wchar_t *n) const override { AMFVariantStruct v; return const_cast<Props &>(props_).get(n, &v) == AMF_OK; } \
-    amf_size AMF_STD_CALL GetPropertyCount() const override { return props_.m.size(); } \
+    AMF_RESULT AMF_STD_CALL GetProperty(const wchar_t *n, AMFVariantStruct *v) const override { return props_.get(n, v); } \
+    amf_bool AMF_STD_CALL HasProperty(const wchar_t *n) const override { return props_.has(n); } \
+    amf_size AMF_STD_CALL GetPropertyCount() const override { return props_.count(); } \
     AMF_RESULT AMF_STD_CALL GetPropertyAt(amf_size i, wchar_t *name, amf_size ns, AMFVariantStruct *v) const override { \
-        if (i >= props_.m.size()) return AMF_OUT_OF_RANGE; auto it = props_.m.begin(); std::advance(it, i); \
-        if (name && ns) { wcsncpy(name, it->first.c_str(), ns - 1); name[ns - 1] = 0; } if (v) *v = it->second.v; return AMF_OK; } \
-    AMF_RESULT AMF_STD_CALL Clear() override { props_.m.clear(); return AMF_OK; } \
+        return props_.get_at(i, name, ns, v); } \
+    AMF_RESULT AMF_STD_CALL Clear() override { props_.clear(); return AMF_OK; } \
     AMF_RESULT AMF_STD_CALL AddTo(AMFPropertyStorage *d, amf_bool ow, amf_bool) const override { \
-        if (!d) return AMF_INVALID_POINTER; for (auto &kv : props_.m) { if (!ow && d->HasProperty(kv.first.c_str())) continue; d->SetProperty(kv.first.c_str(), kv.second.v); } return AMF_OK; } \
-    AMF_RESULT AMF_STD_CALL CopyTo(AMFPropertyStorage *d, amf_bool deep) const override { if (!d) return AMF_INVALID_POINTER; d->Clear(); return AddTo(d, true, deep); } \
+        if (!d) return AMF_INVALID_POINTER; \
+        if (d == static_cast<const AMFPropertyStorage *>(this)) return AMF_OK; \
+        auto snap = props_.snapshot(); \
+        for (const auto &kv : snap) { \
+            if (!ow && d->HasProperty(kv.first.c_str())) continue; \
+            d->SetProperty(kv.first.c_str(), kv.second.v); \
+        } \
+        return AMF_OK; } \
+    AMF_RESULT AMF_STD_CALL CopyTo(AMFPropertyStorage *d, amf_bool deep) const override { \
+        if (!d) return AMF_INVALID_POINTER; \
+        if (d == static_cast<const AMFPropertyStorage *>(this)) return AMF_OK; \
+        d->Clear(); return AddTo(d, true, deep); } \
     void AMF_STD_CALL AddObserver(AMFPropertyStorageObserver *) override {} \
     void AMF_STD_CALL RemoveObserver(AMFPropertyStorageObserver *) override {}
 
@@ -134,13 +250,35 @@ struct Props {
     amf_size AMF_STD_CALL GetPropertiesInfoCount() const override { return 0; } \
     AMF_RESULT AMF_STD_CALL GetPropertyInfo(const wchar_t *, const AMFPropertyInfo **) const override { return AMF_NOT_FOUND; } \
     AMF_RESULT AMF_STD_CALL GetPropertyInfo(amf_size, const AMFPropertyInfo **) const override { return AMF_OUT_OF_RANGE; } \
-    AMF_RESULT AMF_STD_CALL ValidateProperty(const wchar_t *, AMFVariantStruct v, AMFVariantStruct *o) const override { if (o) *o = v; return AMF_OK; }
+    AMF_RESULT AMF_STD_CALL ValidateProperty(const wchar_t *, AMFVariantStruct v, AMFVariantStruct *o) const override { \
+        if (o) return AMFVariantCopy(o, &v); \
+        return AMF_OK; }
+
+static bool calc_host_surface_size(AMF_SURFACE_FORMAT f, amf_int32 w, amf_int32 h,
+                                   amf_int32 hp, amf_int32 vp, size_t *out_sz, size_t *out_uv_off)
+{
+    if (w <= 0 || h <= 0 || vp < 0) return false;
+    int bpp = (f == AMF_SURFACE_NV12) ? 1 : 4;
+    if ((int64_t)w > INT32_MAX / bpp) return false;
+    int64_t min_hp = (int64_t)w * bpp;
+    if (hp < min_hp) return false;
+    int64_t vh = vp ? (int64_t)vp : (int64_t)h;
+    if (vh < h) return false;
+    uint64_t rows = (f == AMF_SURFACE_NV12)
+        ? (uint64_t)vh + ((uint64_t)vh + 1u) / 2u
+        : (uint64_t)vh;
+    if ((uint64_t)hp > SIZE_MAX / rows) return false;
+    *out_sz = (size_t)((uint64_t)hp * rows);
+    if (out_uv_off) *out_uv_off = (size_t)((uint64_t)hp * (uint64_t)vh);
+    return true;
+}
 
 /* ------------------------------------------------------------------- plane / surface / buffer */
 struct PlaneImpl : AMFPlane {
     AMF_REFCOUNT()
     AMF_PLANE_TYPE type; void *ptr; int w, h, pitch, vpitch, px;
-    PlaneImpl(AMF_PLANE_TYPE t, void *p, int w_, int h_, int pitch_, int px_) : type(t), ptr(p), w(w_), h(h_), pitch(pitch_), vpitch(h_), px(px_) {}
+    PlaneImpl(AMF_PLANE_TYPE t, void *p, int w_, int h_, int pitch_, int px_, int vpitch_ = 0)
+        : type(t), ptr(p), w(w_), h(h_), pitch(pitch_), vpitch(vpitch_ ? vpitch_ : h_), px(px_) {}
     AMF_RESULT AMF_STD_CALL QueryInterface(const AMFGuid &i, void **pp) override
     { if (!pp) return AMF_INVALID_POINTER; if (same_iid(i, AMFInterface::IID()) || same_iid(i, AMFPlane::IID())) { *pp = this; Acquire(); return AMF_OK; } *pp = NULL; return AMF_NO_INTERFACE; }
     AMF_PLANE_TYPE AMF_STD_CALL GetType() override { return type; }
@@ -166,15 +304,23 @@ struct SurfaceImpl : AMFSurface {
     std::vector<PlaneImpl *> planes;
     SurfaceImpl(AMF_MEMORY_TYPE m, AMF_SURFACE_FORMAT f, int w_, int h_) : mem(m), fmt(f), w(w_), h(h_) {}
     ~SurfaceImpl() { if (tex) tex->Release(); for (auto p : planes) p->Release(); }
-    void build_planes()
+    bool build_planes()
     {
-        if (mem != AMF_MEMORY_HOST) return;
+        if (mem != AMF_MEMORY_HOST) return true;
         int bpp = (fmt == AMF_SURFACE_NV12) ? 1 : 4;
-        pitch = w * bpp; host.assign((size_t)pitch * h * (fmt == AMF_SURFACE_NV12 ? 3 : 2) / (fmt == AMF_SURFACE_NV12 ? 2 : 1), 0);
+        if (w <= 0 || h <= 0 || (int64_t)w > INT32_MAX / bpp) return false;
+        int hp = w * bpp;
+        size_t sz = 0, uv_off = 0;
+        if (!calc_host_surface_size(fmt, w, h, hp, 0, &sz, &uv_off)) return false;
+        pitch = hp;
+        host.assign(sz, 0);
         if (fmt == AMF_SURFACE_NV12) {
-            planes.push_back(new PlaneImpl(AMF_PLANE_Y, host.data(), w, h, pitch, 1));
-            planes.push_back(new PlaneImpl(AMF_PLANE_UV, host.data() + (size_t)pitch * h, w / 2, h / 2, pitch, 2));
-        } else planes.push_back(new PlaneImpl(AMF_PLANE_PACKED, host.data(), w, h, pitch, 4));
+            planes.push_back(new PlaneImpl(AMF_PLANE_Y, host.data(), w, h, pitch, 1, h));
+            planes.push_back(new PlaneImpl(AMF_PLANE_UV, host.data() + uv_off, (w + 1) / 2, (h + 1) / 2, pitch, 2, (h + 1) / 2));
+        } else {
+            planes.push_back(new PlaneImpl(AMF_PLANE_PACKED, host.data(), w, h, pitch, 4, h));
+        }
+        return true;
     }
     AMF_RESULT AMF_STD_CALL QueryInterface(const AMFGuid &i, void **pp) override
     {
@@ -236,18 +382,155 @@ struct BufferImpl : AMFBuffer {
     void AMF_STD_CALL RemoveObserver(AMFBufferObserver *) override {}
 };
 
+/* ------------------------------------------------------------------- caps */
+struct IOCapsImpl : AMFIOCaps {
+    AMF_REFCOUNT()
+    amf_int32 min_w, max_w, min_h, max_h;
+    std::vector<std::pair<AMF_SURFACE_FORMAT, amf_bool>> formats;
+    std::vector<std::pair<AMF_MEMORY_TYPE, amf_bool>> mem_types;
+
+    IOCapsImpl(amf_int32 mw, amf_int32 mh,
+               std::vector<std::pair<AMF_SURFACE_FORMAT, amf_bool>> fmts,
+               std::vector<std::pair<AMF_MEMORY_TYPE, amf_bool>> mems)
+        : min_w(16), max_w(mw), min_h(16), max_h(mh),
+          formats(std::move(fmts)), mem_types(std::move(mems)) {}
+
+    AMF_RESULT AMF_STD_CALL QueryInterface(const AMFGuid &i, void **pp) override
+    {
+        if (!pp) return AMF_INVALID_POINTER;
+        if (same_iid(i, AMFInterface::IID())) { *pp = this; Acquire(); return AMF_OK; }
+        *pp = nullptr; return AMF_NO_INTERFACE;
+    }
+    void AMF_STD_CALL GetWidthRange(amf_int32 *lo, amf_int32 *hi) const override
+    { if (lo) *lo = min_w; if (hi) *hi = max_w; }
+    void AMF_STD_CALL GetHeightRange(amf_int32 *lo, amf_int32 *hi) const override
+    { if (lo) *lo = min_h; if (hi) *hi = max_h; }
+    amf_int32 AMF_STD_CALL GetVertAlign() const override { return 16; }
+    amf_int32 AMF_STD_CALL GetNumOfFormats() const override { return (amf_int32)formats.size(); }
+    AMF_RESULT AMF_STD_CALL GetFormatAt(amf_int32 index, AMF_SURFACE_FORMAT *format, amf_bool *native) const override
+    {
+        if (index < 0 || (size_t)index >= formats.size()) return AMF_OUT_OF_RANGE;
+        if (format) *format = formats[(size_t)index].first;
+        if (native) *native = formats[(size_t)index].second;
+        return AMF_OK;
+    }
+    amf_int32 AMF_STD_CALL GetNumOfMemoryTypes() const override { return (amf_int32)mem_types.size(); }
+    AMF_RESULT AMF_STD_CALL GetMemoryTypeAt(amf_int32 index, AMF_MEMORY_TYPE *memType, amf_bool *native) const override
+    {
+        if (index < 0 || (size_t)index >= mem_types.size()) return AMF_OUT_OF_RANGE;
+        if (memType) *memType = mem_types[(size_t)index].first;
+        if (native) *native = mem_types[(size_t)index].second;
+        return AMF_OK;
+    }
+    amf_bool AMF_STD_CALL IsInterlacedSupported() const override { return false; }
+};
+
+struct CapsImpl : AMFCaps {
+    AMF_REFCOUNT()
+    AMF_PS_IMPL()
+    AMF_RESULT OnSet(const wchar_t *n, const AMFVariantStruct &v) { return props_.set(n, v); }
+
+    AMF_ACCELERATION_TYPE accel;
+    IOCapsImpl *in_caps = nullptr;
+    IOCapsImpl *out_caps = nullptr;
+
+    CapsImpl(bool hevc, const struct plh_enc_caps_reply &cr)
+    {
+        uint32_t codec_bit = hevc ? (1u << PLH_ENC_CODEC_HEVC) : (1u << PLH_ENC_CODEC_H264);
+        if (!(cr.codecs & codec_bit)) accel = AMF_ACCEL_NOT_SUPPORTED;
+        else if (!strcmp(cr.backend, "software")) accel = AMF_ACCEL_SOFTWARE;
+        else accel = AMF_ACCEL_HARDWARE;
+
+        uint32_t mw = hevc ? cr.hevc_max_w : cr.h264_max_w;
+        uint32_t mh = hevc ? cr.hevc_max_h : cr.h264_max_h;
+        if (!mw) mw = 4096;
+        if (!mh) mh = 4096;
+
+        std::vector<std::pair<AMF_SURFACE_FORMAT, amf_bool>> fmts;
+        fmts.emplace_back(AMF_SURFACE_NV12, true);
+        if (cr.input_formats & (1u << PLH_FMT_BGRA8)) fmts.emplace_back(AMF_SURFACE_BGRA, true);
+        if (cr.input_formats & (1u << PLH_FMT_RGBA8)) fmts.emplace_back(AMF_SURFACE_RGBA, true);
+
+        std::vector<std::pair<AMF_MEMORY_TYPE, amf_bool>> in_mems = {
+            { AMF_MEMORY_DX11, true },
+            { AMF_MEMORY_HOST, false },
+        };
+        std::vector<std::pair<AMF_MEMORY_TYPE, amf_bool>> out_mems = {
+            { AMF_MEMORY_HOST, true },
+        };
+
+        in_caps = new IOCapsImpl((amf_int32)mw, (amf_int32)mh, fmts, in_mems);
+        out_caps = new IOCapsImpl((amf_int32)mw, (amf_int32)mh, {}, out_mems);
+
+        AMF_ACCELERATION_TYPE csc = (accel == AMF_ACCEL_HARDWARE) ? AMF_ACCEL_GPU : AMF_ACCEL_SOFTWARE;
+        if (hevc) {
+            props_.set(AMF_VIDEO_ENCODER_HEVC_CAP_MAX_BITRATE, make_i64(100000000));
+            props_.set(AMF_VIDEO_ENCODER_HEVC_CAP_NUM_OF_STREAMS, make_i64(4));
+            props_.set(AMF_VIDEO_ENCODER_HEVC_CAP_MAX_PROFILE, make_i64(AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN));
+            props_.set(AMF_VIDEO_ENCODER_HEVC_CAP_MAX_TIER, make_i64(AMF_VIDEO_ENCODER_HEVC_TIER_MAIN));
+            props_.set(AMF_VIDEO_ENCODER_HEVC_CAP_MAX_LEVEL, make_i64(AMF_LEVEL_6_2));
+            props_.set(AMF_VIDEO_ENCODER_HEVC_CAP_MIN_REFERENCE_FRAMES, make_i64(1));
+            props_.set(AMF_VIDEO_ENCODER_HEVC_CAP_MAX_REFERENCE_FRAMES, make_i64(1));
+            props_.set(AMF_VIDEO_ENCODER_HEVC_CAP_MAX_TEMPORAL_LAYERS, make_i64(1));
+            props_.set(AMF_VIDEO_ENCODER_HEVC_CAP_NUM_OF_HW_INSTANCES, make_i64(1));
+            props_.set(AMF_VIDEO_ENCODER_HEVC_CAP_COLOR_CONVERSION, make_i64(csc));
+        } else {
+            props_.set(AMF_VIDEO_ENCODER_CAP_MAX_BITRATE, make_i64(100000000));
+            props_.set(AMF_VIDEO_ENCODER_CAP_NUM_OF_STREAMS, make_i64(4));
+            props_.set(AMF_VIDEO_ENCODER_CAP_MAX_PROFILE, make_i64(AMF_VIDEO_ENCODER_PROFILE_HIGH));
+            props_.set(AMF_VIDEO_ENCODER_CAP_MAX_LEVEL, make_i64(AMF_H264_LEVEL__6_2));
+            props_.set(AMF_VIDEO_ENCODER_CAP_BFRAMES, make_bool(false));
+            props_.set(AMF_VIDEO_ENCODER_CAP_MIN_REFERENCE_FRAMES, make_i64(1));
+            props_.set(AMF_VIDEO_ENCODER_CAP_MAX_REFERENCE_FRAMES, make_i64(1));
+            props_.set(AMF_VIDEO_ENCODER_CAP_MAX_TEMPORAL_LAYERS, make_i64(1));
+            props_.set(AMF_VIDEO_ENCODER_CAP_NUM_OF_HW_INSTANCES, make_i64(1));
+            props_.set(AMF_VIDEO_ENCODER_CAP_COLOR_CONVERSION, make_i64(csc));
+        }
+    }
+    ~CapsImpl()
+    {
+        if (in_caps) in_caps->Release();
+        if (out_caps) out_caps->Release();
+    }
+
+    AMF_RESULT AMF_STD_CALL QueryInterface(const AMFGuid &i, void **pp) override
+    {
+        if (!pp) return AMF_INVALID_POINTER;
+        if (same_iid(i, AMFInterface::IID()) || same_iid(i, AMFPropertyStorage::IID())) { *pp = this; Acquire(); return AMF_OK; }
+        *pp = nullptr; return AMF_NO_INTERFACE;
+    }
+    AMF_ACCELERATION_TYPE AMF_STD_CALL GetAccelerationType() const override { return accel; }
+    AMF_RESULT AMF_STD_CALL GetInputCaps(AMFIOCaps **input) override
+    {
+        if (!input) return AMF_INVALID_POINTER;
+        *input = in_caps;
+        if (in_caps) in_caps->Acquire();
+        return AMF_OK;
+    }
+    AMF_RESULT AMF_STD_CALL GetOutputCaps(AMFIOCaps **output) override
+    {
+        if (!output) return AMF_INVALID_POINTER;
+        *output = out_caps;
+        if (out_caps) out_caps->Acquire();
+        return AMF_OK;
+    }
+};
+
 /* ---------------------------------------------------------------- encoder component */
 struct Context;
 
 struct Encoder : AMFComponent {
     AMF_REFCOUNT()
     AMF_PSX_IMPL()
-    Context *ctx; bool hevc; std::mutex mu;
+    Context *ctx; bool hevc; std::recursive_mutex mu;
     struct plh_conn *conn = nullptr; bool open = false, drained = false;
     uint32_t sid = 0; struct plh_enc_open_reply orp; struct plh_shm_map shm; bool shm_ok = false;
     int w = 0, h = 0; AMF_SURFACE_FORMAT fmt = AMF_SURFACE_UNKNOWN;
     std::deque<BufferImpl *> out;
-    ID3D11Texture2D *stage = nullptr; D3D11_TEXTURE2D_DESC stage_desc{};
+    ID3D11Texture2D *stage[2] = { nullptr, nullptr };
+    ID3D11Device *stage_dev[2] = { nullptr, nullptr };
+    D3D11_TEXTURE2D_DESC stage_desc[2] = {};
+    int stage_idx = 0;
     uint64_t nframes = 0;
 
     Encoder(Context *c, bool hevc_);
@@ -256,7 +539,7 @@ struct Encoder : AMFComponent {
     {
         alog("%s SetProperty %s = %s", hevc ? "HEVC" : "AVC", W8(n).c_str(), vstr(&v).c_str());
         AMF_RESULT r = props_.set(n, v);
-        if (open) apply_live(n, v);
+        if (r == AMF_OK && n) apply_live(n, v);
         return r;
     }
     void apply_live(const wchar_t *n, const AMFVariantStruct &v);
@@ -264,14 +547,18 @@ struct Encoder : AMFComponent {
     bool geti(const wchar_t *base, int64_t *o)
     {
         std::wstring b = base;
+        if (hevc && props_.geti((L"Hevc" + b).c_str(), o)) return true;
         if (props_.geti(b.c_str(), o)) return true;
-        return props_.geti((L"Hevc" + b).c_str(), o);
+        if (!hevc && props_.geti((L"Hevc" + b).c_str(), o)) return true;
+        return false;
     }
     bool getv(const wchar_t *base, AMFVariantStruct *v)
     {
         std::wstring b = base;
+        if (hevc && props_.get((L"Hevc" + b).c_str(), v) == AMF_OK) return true;
         if (props_.get(b.c_str(), v) == AMF_OK) return true;
-        return props_.get((L"Hevc" + b).c_str(), v) == AMF_OK;
+        if (!hevc && props_.get((L"Hevc" + b).c_str(), v) == AMF_OK) return true;
+        return false;
     }
 
     AMF_RESULT AMF_STD_CALL QueryInterface(const AMFGuid &i, void **pp) override
@@ -284,25 +571,25 @@ struct Encoder : AMFComponent {
     AMF_RESULT AMF_STD_CALL Init(AMF_SURFACE_FORMAT format, amf_int32 width, amf_int32 height) override;
     AMF_RESULT AMF_STD_CALL ReInit(amf_int32 width, amf_int32 height) override;
     AMF_RESULT AMF_STD_CALL Terminate() override;
-    AMF_RESULT AMF_STD_CALL Drain() override { alog("Drain"); drained = true; return AMF_OK; }
-    AMF_RESULT AMF_STD_CALL Flush() override { alog("Flush"); std::lock_guard<std::mutex> l(mu); for (auto b : out) b->Release(); out.clear(); return AMF_OK; }
+    AMF_RESULT AMF_STD_CALL Drain() override { alog("Drain"); std::lock_guard<std::recursive_mutex> l(mu); drained = true; return AMF_OK; }
+    AMF_RESULT AMF_STD_CALL Flush() override { alog("Flush"); std::lock_guard<std::recursive_mutex> l(mu); for (auto b : out) b->Release(); out.clear(); drained = false; return AMF_OK; }
     AMF_RESULT AMF_STD_CALL SubmitInput(AMFData *d) override;
     AMF_RESULT AMF_STD_CALL QueryOutput(AMFData **pp) override;
     AMFContext *AMF_STD_CALL GetContext() override;
     AMF_RESULT AMF_STD_CALL SetOutputDataAllocatorCB(AMFDataAllocatorCB *) override { return AMF_NOT_SUPPORTED; }
-    AMF_RESULT AMF_STD_CALL GetCaps(AMFCaps **) override { alog("GetCaps -> NOT_SUPPORTED"); return AMF_NOT_SUPPORTED; }
+    AMF_RESULT AMF_STD_CALL GetCaps(AMFCaps **pp) override;
     AMF_RESULT AMF_STD_CALL Optimize(AMFComponentOptimizationCallback *) override { return AMF_OK; }
     void close_session();
-    AMF_RESULT read_texture(SurfaceImpl *s, uint8_t *slot, uint32_t stride, uint32_t *uvoff, uint32_t *pf, uint32_t *rw, uint32_t *rh);
+    AMF_RESULT read_texture(SurfaceImpl *s, uint8_t *slot, uint32_t stride, uint64_t *uvoff, uint32_t *pf, uint32_t *rw, uint32_t *rh);
 };
 
-/* ---------------------------------------------------------------------- contexte */
+/* ---------------------------------------------------------------------- context */
 #define NS(...) { alog("Context::%s -> NOT_SUPPORTED", __func__); return AMF_NOT_SUPPORTED; }
 struct Context : AMFContext3 {
     AMF_REFCOUNT()
     AMF_PS_IMPL()
     AMF_RESULT OnSet(const wchar_t *n, const AMFVariantStruct &v) { alog("Context SetProperty %s = %s", W8(n).c_str(), vstr(&v).c_str()); return props_.set(n, v); }
-    ID3D11Device *dev = nullptr; std::mutex dxmu;
+    ID3D11Device *dev = nullptr; std::recursive_mutex dxmu;
 
     ~Context() { if (dev) dev->Release(); }
     AMF_RESULT AMF_STD_CALL QueryInterface(const AMFGuid &i, void **pp) override
@@ -313,7 +600,12 @@ struct Context : AMFContext3 {
         alog("Context::QueryInterface unknown IID %08x", (unsigned)i.data1);
         *pp = NULL; return AMF_NO_INTERFACE;
     }
-    AMF_RESULT AMF_STD_CALL Terminate() override { if (dev) { dev->Release(); dev = nullptr; } return AMF_OK; }
+    AMF_RESULT AMF_STD_CALL Terminate() override
+    {
+        std::lock_guard<std::recursive_mutex> l(dxmu);
+        if (dev) { dev->Release(); dev = nullptr; }
+        return AMF_OK;
+    }
     AMF_RESULT AMF_STD_CALL InitDX9(void *) override NS()
     void *AMF_STD_CALL GetDX9Device(AMF_DX_VERSION) override { return nullptr; }
     AMF_RESULT AMF_STD_CALL LockDX9() override NS()
@@ -327,13 +619,17 @@ struct Context : AMFContext3 {
         plh_conn_close(c);
         if (d) {
             ID3D11Device *nd = (ID3D11Device *)d;
-            std::lock_guard<std::mutex> l(dxmu);
+            std::lock_guard<std::recursive_mutex> l(dxmu);
             if (dev) dev->Release();
             dev = nd; dev->AddRef();
         }
         return AMF_OK;
     }
-    void *AMF_STD_CALL GetDX11Device(AMF_DX_VERSION) override { return dev; }
+    void *AMF_STD_CALL GetDX11Device(AMF_DX_VERSION) override
+    {
+        std::lock_guard<std::recursive_mutex> l(dxmu);
+        return dev;
+    }
     AMF_RESULT AMF_STD_CALL LockDX11() override { dxmu.lock(); return AMF_OK; }
     AMF_RESULT AMF_STD_CALL UnlockDX11() override { dxmu.unlock(); return AMF_OK; }
     AMF_RESULT AMF_STD_CALL InitOpenCL(void *) override NS()
@@ -361,42 +657,53 @@ struct Context : AMFContext3 {
     AMF_RESULT AMF_STD_CALL AllocBuffer(AMF_MEMORY_TYPE t, amf_size n, AMFBuffer **pp) override
     {
         alog("AllocBuffer type=%d size=%zu", (int)t, (size_t)n);
-        if (!pp) return AMF_INVALID_POINTER; BufferImpl *b = new BufferImpl; b->data.resize(n); *pp = b; return AMF_OK;
+        if (!pp) return AMF_INVALID_POINTER;
+        BufferImpl *b = new BufferImpl; b->data.resize(n); *pp = b; return AMF_OK;
     }
     AMF_RESULT AMF_STD_CALL AllocSurface(AMF_MEMORY_TYPE t, AMF_SURFACE_FORMAT f, amf_int32 w, amf_int32 h, AMFSurface **pp) override
     {
         alog("AllocSurface type=%d fmt=%d %dx%d", (int)t, (int)f, w, h);
         if (!pp) return AMF_INVALID_POINTER;
+        if (w <= 0 || h <= 0) return AMF_INVALID_ARG;
         if (f != AMF_SURFACE_NV12 && f != AMF_SURFACE_BGRA && f != AMF_SURFACE_RGBA) return AMF_SURFACE_FORMAT_NOT_SUPPORTED;
         SurfaceImpl *s = new SurfaceImpl(t, f, w, h);
-        if (t == AMF_MEMORY_HOST) { s->build_planes(); }
-        else if (t == AMF_MEMORY_DX11) {
+        if (t == AMF_MEMORY_HOST) {
+            if (!s->build_planes()) { delete s; return AMF_INVALID_ARG; }
+        } else if (t == AMF_MEMORY_DX11) {
+            std::lock_guard<std::recursive_mutex> l(dxmu);
             if (!dev) { delete s; return AMF_NOT_INITIALIZED; }
-            D3D11_TEXTURE2D_DESC d{}; d.Width = w; d.Height = h; d.MipLevels = 1; d.ArraySize = 1; d.SampleDesc.Count = 1;
+            D3D11_TEXTURE2D_DESC d{}; d.Width = (UINT)w; d.Height = (UINT)h; d.MipLevels = 1; d.ArraySize = 1; d.SampleDesc.Count = 1;
             d.Format = f == AMF_SURFACE_NV12 ? DXGI_FORMAT_NV12 : f == AMF_SURFACE_BGRA ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
             d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
             HRESULT hr = dev->CreateTexture2D(&d, NULL, &s->tex);
             if (FAILED(hr)) { alog("AllocSurface DX11: CreateTexture2D 0x%lx", (unsigned long)hr); delete s; return AMF_DIRECTX_FAILED; }
+            s->planes.push_back(new PlaneImpl(AMF_PLANE_PACKED, s->tex, w, h, 0, f == AMF_SURFACE_NV12 ? 1 : 4, h));
         } else { delete s; return AMF_NOT_SUPPORTED; }
         *pp = s; return AMF_OK;
     }
     AMF_RESULT AMF_STD_CALL AllocAudioBuffer(AMF_MEMORY_TYPE, AMF_AUDIO_FORMAT, amf_int32, amf_int32, amf_int32, AMFAudioBuffer **) override NS()
     AMF_RESULT AMF_STD_CALL CreateBufferFromHostNative(void *p, amf_size n, AMFBuffer **pp, AMFBufferObserver *) override
     {
-        if (!pp || !p) return AMF_INVALID_POINTER; BufferImpl *b = new BufferImpl; b->data.assign((uint8_t *)p, (uint8_t *)p + n); *pp = b; return AMF_OK;
+        if (!pp || !p) return AMF_INVALID_POINTER;
+        BufferImpl *b = new BufferImpl; b->data.assign((uint8_t *)p, (uint8_t *)p + n); *pp = b; return AMF_OK;
     }
     AMF_RESULT AMF_STD_CALL CreateSurfaceFromHostNative(AMF_SURFACE_FORMAT f, amf_int32 w, amf_int32 h, amf_int32 hp, amf_int32 vp, void *data, AMFSurface **pp, AMFSurfaceObserver *) override
     {
-        alog("CreateSurfaceFromHostNative fmt=%d %dx%d pitch=%d", (int)f, w, h, hp);
+        alog("CreateSurfaceFromHostNative fmt=%d %dx%d pitch=%d vpitch=%d", (int)f, w, h, hp, vp);
         if (!pp || !data) return AMF_INVALID_POINTER;
         if (f != AMF_SURFACE_NV12 && f != AMF_SURFACE_BGRA && f != AMF_SURFACE_RGBA) return AMF_SURFACE_FORMAT_NOT_SUPPORTED;
+        size_t sz = 0, uv_off = 0;
+        if (!calc_host_surface_size(f, w, h, hp, vp, &sz, &uv_off)) return AMF_INVALID_ARG;
+        int vh = vp ? vp : h;
         SurfaceImpl *s = new SurfaceImpl(AMF_MEMORY_HOST, f, w, h);
-        s->pitch = hp; size_t sz = (size_t)hp * (vp ? vp : h) * (f == AMF_SURFACE_NV12 ? 3 : 2) / (f == AMF_SURFACE_NV12 ? 2 : 1);
+        s->pitch = hp;
         s->host.assign((uint8_t *)data, (uint8_t *)data + sz);
         if (f == AMF_SURFACE_NV12) {
-            s->planes.push_back(new PlaneImpl(AMF_PLANE_Y, s->host.data(), w, h, hp, 1));
-            s->planes.push_back(new PlaneImpl(AMF_PLANE_UV, s->host.data() + (size_t)hp * (vp ? vp : h), w / 2, h / 2, hp, 2));
-        } else s->planes.push_back(new PlaneImpl(AMF_PLANE_PACKED, s->host.data(), w, h, hp, 4));
+            s->planes.push_back(new PlaneImpl(AMF_PLANE_Y, s->host.data(), w, h, hp, 1, vh));
+            s->planes.push_back(new PlaneImpl(AMF_PLANE_UV, s->host.data() + uv_off, (w + 1) / 2, (h + 1) / 2, hp, 2, (vh + 1) / 2));
+        } else {
+            s->planes.push_back(new PlaneImpl(AMF_PLANE_PACKED, s->host.data(), w, h, hp, 4, vh));
+        }
         *pp = s; return AMF_OK;
     }
     AMF_RESULT AMF_STD_CALL CreateSurfaceFromDX9Native(void *, AMFSurface **, AMFSurfaceObserver *) override NS()
@@ -404,11 +711,28 @@ struct Context : AMFContext3 {
     {
         if (!t || !pp) return AMF_INVALID_POINTER;
         ID3D11Texture2D *tx = (ID3D11Texture2D *)t; D3D11_TEXTURE2D_DESC d; tx->GetDesc(&d);
-        AMF_SURFACE_FORMAT f = d.Format == DXGI_FORMAT_NV12 ? AMF_SURFACE_NV12 : d.Format == DXGI_FORMAT_B8G8R8A8_UNORM ? AMF_SURFACE_BGRA :
-                               d.Format == DXGI_FORMAT_R8G8B8A8_UNORM ? AMF_SURFACE_RGBA : AMF_SURFACE_UNKNOWN;
+        AMF_SURFACE_FORMAT f = AMF_SURFACE_UNKNOWN;
+        switch (d.Format) {
+        case DXGI_FORMAT_NV12:
+            f = AMF_SURFACE_NV12; break;
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8X8_UNORM:
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+            f = AMF_SURFACE_BGRA; break;
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+            f = AMF_SURFACE_RGBA; break;
+        default: break;
+        }
         alog("CreateSurfaceFromDX11Native %ux%u dxgi=%d -> amf fmt %d", d.Width, d.Height, (int)d.Format, (int)f);
         if (f == AMF_SURFACE_UNKNOWN) return AMF_SURFACE_FORMAT_NOT_SUPPORTED;
-        SurfaceImpl *s = new SurfaceImpl(AMF_MEMORY_DX11, f, d.Width, d.Height); s->tex = tx; tx->AddRef(); *pp = s; return AMF_OK;
+        if (d.Width == 0 || d.Height == 0 || d.Width > INT32_MAX || d.Height > INT32_MAX) return AMF_INVALID_ARG;
+        SurfaceImpl *s = new SurfaceImpl(AMF_MEMORY_DX11, f, (int)d.Width, (int)d.Height);
+        s->tex = tx; tx->AddRef();
+        s->planes.push_back(new PlaneImpl(AMF_PLANE_PACKED, s->tex, (int)d.Width, (int)d.Height, 0,
+                                          f == AMF_SURFACE_NV12 ? 1 : 4, (int)d.Height));
+        *pp = s; return AMF_OK;
     }
     AMF_RESULT AMF_STD_CALL CreateSurfaceFromOpenGLNative(AMF_SURFACE_FORMAT, amf_handle, AMFSurface **, AMFSurfaceObserver *) override NS()
     AMF_RESULT AMF_STD_CALL CreateSurfaceFromGrallocNative(amf_handle, AMFSurface **, AMFSurfaceObserver *) override NS()
@@ -440,8 +764,42 @@ struct Context : AMFContext3 {
 
 /* ------------------------------------------------------------- Encoder: implementation */
 Encoder::Encoder(Context *c, bool hevc_) : ctx(c), hevc(hevc_) { memset(&orp, 0, sizeof orp); memset(&shm, 0, sizeof shm); ctx->Acquire(); }
-Encoder::~Encoder() { close_session(); for (auto b : out) b->Release(); if (stage) stage->Release(); ctx->Release(); }
+Encoder::~Encoder()
+{
+    close_session();
+    for (auto b : out) b->Release();
+    for (int i = 0; i < 2; i++) if (stage[i]) stage[i]->Release();
+    ctx->Release();
+}
 AMFContext *Encoder::GetContext() { return ctx; }
+
+AMF_RESULT Encoder::GetCaps(AMFCaps **pp)
+{
+    if (!pp) return AMF_INVALID_POINTER;
+    std::lock_guard<std::recursive_mutex> l(mu);
+    struct plh_conn *c = conn;
+    struct plh_conn *tmp = nullptr;
+    if (!c) {
+        struct plh_hello_reply hr;
+        if (plh_conn_open(&tmp, PLH_CLIENT_ENCODER, "amfrt64-caps", &hr)) {
+            alog("GetCaps: plh-bridge unreachable");
+            return AMF_NO_DEVICE;
+        }
+        c = tmp;
+    }
+    struct plh_enc_caps_reply cr = {};
+    uint32_t len = 0;
+    int st = plh_conn_request(c, PLH_MSG_ENC_CAPS, NULL, 0, &cr, sizeof cr, &len, 3000);
+    if (tmp) plh_conn_close(tmp);
+    if (st != PLH_OK || cr.status != 0 || len < sizeof cr) {
+        alog("GetCaps: ENC_CAPS failed st=%d status=%d", st, cr.status);
+        return AMF_NO_DEVICE;
+    }
+    *pp = new CapsImpl(hevc, cr);
+    alog("GetCaps(%s): backend=%s codecs=0x%x max=%ux%u", hevc ? "HEVC" : "AVC", cr.backend, cr.codecs,
+         hevc ? cr.hevc_max_w : cr.h264_max_w, hevc ? cr.hevc_max_h : cr.h264_max_h);
+    return AMF_OK;
+}
 
 void Encoder::close_session()
 {
@@ -455,24 +813,121 @@ void Encoder::close_session()
 
 static uint32_t rcmap(int64_t m, bool hevc)
 {
-    (void)hevc;
-    switch (m) { case 0: return PLH_ENC_RC_CQP; case 1: return PLH_ENC_RC_CBR; default: return PLH_ENC_RC_VBR; }
+    if (hevc) {
+        switch (m) {
+        case AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CONSTANT_QP:
+            return PLH_ENC_RC_CQP;
+        case AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CBR:
+        case AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_HIGH_QUALITY_CBR:
+            return PLH_ENC_RC_CBR;
+        case AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR:
+        case AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR:
+        case AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_QUALITY_VBR:
+        case AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_HIGH_QUALITY_VBR:
+            return PLH_ENC_RC_VBR;
+        default:
+            return PLH_ENC_RC_CBR;
+        }
+    }
+    switch (m) {
+    case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CONSTANT_QP:
+        return PLH_ENC_RC_CQP;
+    case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CBR:
+    case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_HIGH_QUALITY_CBR:
+        return PLH_ENC_RC_CBR;
+    case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR:
+    case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR:
+    case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_QUALITY_VBR:
+    case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_HIGH_QUALITY_VBR:
+        return PLH_ENC_RC_VBR;
+    default:
+        return PLH_ENC_RC_CBR;
+    }
+}
+
+static int32_t qmap(int64_t m, bool hevc)
+{
+    if (hevc) {
+        switch (m) {
+        case AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_SPEED:        return 0;
+        case AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_BALANCED:     return 1;
+        case AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_QUALITY:
+        case AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_HIGH_QUALITY: return 2;
+        default: return -1;
+        }
+    }
+    switch (m) {
+    case AMF_VIDEO_ENCODER_QUALITY_PRESET_SPEED:        return 0;
+    case AMF_VIDEO_ENCODER_QUALITY_PRESET_BALANCED:     return 1;
+    case AMF_VIDEO_ENCODER_QUALITY_PRESET_QUALITY:
+    case AMF_VIDEO_ENCODER_QUALITY_PRESET_HIGH_QUALITY: return 2;
+    default: return -1;
+    }
+}
+
+static uint32_t profmap(int64_t m, bool hevc)
+{
+    if (hevc) {
+        return m == AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN ? 1u : 0u;
+    }
+    switch (m) {
+    case AMF_VIDEO_ENCODER_PROFILE_BASELINE:
+    case AMF_VIDEO_ENCODER_PROFILE_CONSTRAINED_BASELINE:
+        return 66u;
+    case AMF_VIDEO_ENCODER_PROFILE_MAIN:
+        return 77u;
+    case AMF_VIDEO_ENCODER_PROFILE_HIGH:
+    case AMF_VIDEO_ENCODER_PROFILE_CONSTRAINED_HIGH:
+        return 100u;
+    default:
+        return 0u;
+    }
 }
 
 void Encoder::apply_live(const wchar_t *n, const AMFVariantStruct &v)
 {
     std::wstring s = n; if (s.rfind(L"Hevc", 0) == 0) s = s.substr(4);
-    if ((s == L"TargetBitrate" || s == L"PeakBitrate") && v.type == AMF_VARIANT_INT64 && conn) {
+    if ((s == L"TargetBitrate" || s == L"PeakBitrate") && v.type == AMF_VARIANT_INT64) {
+        std::lock_guard<std::recursive_mutex> l(mu);
+        if (!open || !conn) return;
         int64_t t = 0, p = 0; geti(L"TargetBitrate", &t); geti(L"PeakBitrate", &p);
-        struct plh_enc_reconfig rc = {}; rc.session_id = sid; rc.bitrate = (uint32_t)t; rc.peak_bitrate = (uint32_t)p;
-        uint32_t l; int r = plh_conn_request(conn, PLH_MSG_ENC_RECONFIG, &rc, sizeof rc, NULL, 0, &l, 3000);
+        struct plh_enc_reconfig rc = {};
+        rc.session_id = sid;
+        rc.bitrate = t > 0 ? (t > (int64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)t) : 0u;
+        rc.peak_bitrate = p > 0 ? (p > (int64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)p) : 0u;
+        uint32_t len = 0;
+        int r = plh_conn_request(conn, PLH_MSG_ENC_RECONFIG, &rc, sizeof rc, NULL, 0, &len, 3000);
         alog("bitrate reconfig %lld/%lld -> %d", (long long)t, (long long)p, r);
+    } else if (s == L"FrameRate" && v.type == AMF_VARIANT_RATE) {
+        std::lock_guard<std::recursive_mutex> l(mu);
+        if (!open || !conn) return;
+        if (v.rateValue.num < 1 || v.rateValue.num > 65535 || v.rateValue.den < 1 || v.rateValue.den > 65535) return;
+        struct plh_enc_reconfig_ex rc = {};
+        rc.session_id = sid;
+        rc.flags = PLH_ENC_RECFG_FPS;
+        rc.fps_num = v.rateValue.num;
+        rc.fps_den = v.rateValue.den;
+        uint32_t len = 0;
+        int r = plh_conn_request(conn, PLH_MSG_ENC_RECONFIG_EX, &rc, sizeof rc, NULL, 0, &len, 3000);
+        alog("fps reconfig %u/%u -> %d", rc.fps_num, rc.fps_den, r);
+    } else if ((s == L"QPI" || s == L"QPP" || s == L"QP_I" || s == L"QP_P") && v.type == AMF_VARIANT_INT64) {
+        std::lock_guard<std::recursive_mutex> l(mu);
+        if (!open || !conn) return;
+        if (v.int64Value < 0 || v.int64Value > 51) return;
+        struct plh_enc_reconfig_ex rc = {};
+        rc.session_id = sid;
+        rc.flags = PLH_ENC_RECFG_QP;
+        if (s == L"QPI" || s == L"QP_I") rc.qp_i = (uint32_t)v.int64Value;
+        else rc.qp_p = (uint32_t)v.int64Value;
+        uint32_t len = 0;
+        int r = plh_conn_request(conn, PLH_MSG_ENC_RECONFIG_EX, &rc, sizeof rc, NULL, 0, &len, 3000);
+        alog("qp reconfig %s=%lld -> %d", W8(n).c_str(), (long long)v.int64Value, r);
     }
 }
 
 AMF_RESULT Encoder::Init(AMF_SURFACE_FORMAT format, amf_int32 width, amf_int32 height)
 {
-    std::lock_guard<std::mutex> l(mu);
+    std::lock_guard<std::recursive_mutex> l(mu);
     alog("%s Init fmt=%d %dx%d", hevc ? "HEVC" : "AVC", (int)format, width, height);
     if (open) return AMF_ALREADY_INITIALIZED;
     uint32_t pf = format == AMF_SURFACE_NV12 ? PLH_FMT_NV12 : format == AMF_SURFACE_BGRA ? PLH_FMT_BGRA8 : format == AMF_SURFACE_RGBA ? PLH_FMT_RGBA8 : 0;
@@ -481,52 +936,147 @@ AMF_RESULT Encoder::Init(AMF_SURFACE_FORMAT format, amf_int32 width, amf_int32 h
     if (plh_conn_open(&conn, PLH_CLIENT_ENCODER, "amfrt64", &hr)) { conn = nullptr; alog("Init: plh-bridge unreachable"); return AMF_NO_DEVICE; }
 
     struct plh_enc_open o; memset(&o, 0, sizeof o);
-    int64_t v = 0; AMFVariantStruct vs;
+    int64_t v = 0;
+    AMFVariantStruct vs; AMFVariantInit(&vs);
     o.codec = hevc ? PLH_ENC_CODEC_HEVC : PLH_ENC_CODEC_H264;
-    o.width = width; o.height = height; o.fps_num = 60; o.fps_den = 1;
-    if (getv(L"FrameRate", &vs) && vs.type == AMF_VARIANT_RATE && vs.rateValue.num && vs.rateValue.den) { o.fps_num = vs.rateValue.num; o.fps_den = vs.rateValue.den; }
+    if (hevc ? props_.geti(AMF_VIDEO_ENCODER_HEVC_PROFILE, &v) : props_.geti(AMF_VIDEO_ENCODER_PROFILE, &v))
+        o.profile = profmap(v, hevc);
+    o.width = width > 0 ? (uint32_t)width : 0u;
+    o.height = height > 0 ? (uint32_t)height : 0u;
+    o.fps_num = 60; o.fps_den = 1;
+    if (getv(L"FrameRate", &vs)) {
+        if (vs.type == AMF_VARIANT_RATE && vs.rateValue.num && vs.rateValue.den) {
+            o.fps_num = vs.rateValue.num; o.fps_den = vs.rateValue.den;
+        }
+        AMFVariantClear(&vs);
+    }
     /* Init()/ReInit() arguments win (AMF semantics: they update FrameSize); the property only fills in a missing size.
      * A stale FrameSize from the previous session must never override a new size (virtual display / display switch). */
-    if ((width <= 0 || height <= 0) && getv(L"FrameSize", &vs) && vs.type == AMF_VARIANT_SIZE && vs.sizeValue.width > 0) { o.width = vs.sizeValue.width; o.height = vs.sizeValue.height; }
-    if (o.width <= 0 || o.height <= 0) { close_session(); return AMF_INVALID_ARG; }
-    o.rc = geti(L"RateControlMethod", &v) ? rcmap(v, hevc) : PLH_ENC_RC_CBR;
-    o.bitrate = geti(L"TargetBitrate", &v) ? (uint32_t)v : 10000000;
-    o.peak_bitrate = geti(L"PeakBitrate", &v) ? (uint32_t)v : o.bitrate;
-    o.vbv_size = geti(L"VBVBufferSize", &v) ? (uint32_t)v : 0;
-    if (geti(L"QPI", &v)) o.qp_i = (uint32_t)v;
-    if (geti(L"QPP", &v)) o.qp_p = (uint32_t)v;
-    if (geti(L"MinQP", &v)) o.min_qp = (uint32_t)v;
-    if (geti(L"MaxQP", &v)) o.max_qp = (uint32_t)v;
+    if ((width <= 0 || height <= 0) && getv(L"FrameSize", &vs)) {
+        if (vs.type == AMF_VARIANT_SIZE && vs.sizeValue.width > 0 && vs.sizeValue.height > 0) {
+            o.width = (uint32_t)vs.sizeValue.width; o.height = (uint32_t)vs.sizeValue.height;
+        }
+        AMFVariantClear(&vs);
+    }
+    if (o.width == 0 || o.height == 0) { close_session(); return AMF_INVALID_ARG; }
+    o.rc = geti(L"RateControlMethod", &v) ? rcmap(v, hevc) : (uint32_t)PLH_ENC_RC_CBR;
+    o.bitrate = geti(L"TargetBitrate", &v) && v > 0 ? (uint32_t)v : 10000000u;
+    o.peak_bitrate = geti(L"PeakBitrate", &v) && v > 0 ? (uint32_t)v : o.bitrate;
+    o.vbv_size = geti(L"VBVBufferSize", &v) && v > 0 ? (uint32_t)v : 0u;
+    if (hevc) {
+        if (props_.geti(AMF_VIDEO_ENCODER_HEVC_QP_I, &v)) o.qp_i = (uint32_t)v;
+        if (props_.geti(AMF_VIDEO_ENCODER_HEVC_QP_P, &v)) o.qp_p = (uint32_t)v;
+        if (props_.geti(AMF_VIDEO_ENCODER_HEVC_MIN_QP_I, &v) || props_.geti(AMF_VIDEO_ENCODER_HEVC_MIN_QP_P, &v))
+            o.min_qp = (uint32_t)v;
+        if (props_.geti(AMF_VIDEO_ENCODER_HEVC_MAX_QP_I, &v) || props_.geti(AMF_VIDEO_ENCODER_HEVC_MAX_QP_P, &v))
+            o.max_qp = (uint32_t)v;
+    } else {
+        if (props_.geti(AMF_VIDEO_ENCODER_QP_I, &v)) o.qp_i = (uint32_t)v;
+        if (props_.geti(AMF_VIDEO_ENCODER_QP_P, &v)) o.qp_p = (uint32_t)v;
+        if (props_.geti(AMF_VIDEO_ENCODER_MIN_QP, &v)) o.min_qp = (uint32_t)v;
+        if (props_.geti(AMF_VIDEO_ENCODER_MAX_QP, &v)) o.max_qp = (uint32_t)v;
+    }
     o.idr_period = 0;
-    if (!hevc && geti(L"IDRPeriod", &v)) o.idr_period = (uint32_t)v;
-    if (hevc && geti(L"GOPSize", &v)) { int64_t g = 1; geti(L"GOPSPerIDR", &g); o.idr_period = (uint32_t)(v * (g ? g : 1)); }
+    if (!hevc && props_.geti(AMF_VIDEO_ENCODER_IDR_PERIOD, &v)) {
+        o.idr_period = v > 0 ? (v > (int64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)v) : 0u;
+    }
+    if (hevc && props_.geti(AMF_VIDEO_ENCODER_HEVC_GOP_SIZE, &v)) {
+        int64_t g = 1;
+        props_.geti(AMF_VIDEO_ENCODER_HEVC_NUM_GOPS_PER_IDR, &g);
+        if (g <= 0 || v <= 0) {
+            o.idr_period = 0;
+        } else {
+            uint64_t uv = (uint64_t)v, ug = (uint64_t)g;
+            o.idr_period = (uv > UINT32_MAX / ug) ? UINT32_MAX : (uint32_t)(uv * ug);
+        }
+    }
     o.quality = -1;
-    if (geti(L"QualityPreset", &v)) o.quality = v == 0 ? 2 : v == 1 ? 1 : 0; /* AMF: 0 BALANCED?,... */
-    if (hevc ? geti(L"NominalRange", &v) : geti(L"FullRangeColor", &v)) o.full_range = hevc ? (v == 0) : (v != 0);
+    if (geti(L"QualityPreset", &v)) o.quality = qmap(v, hevc);
+    if (hevc ? props_.geti(AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE, &v)
+             : props_.geti(AMF_VIDEO_ENCODER_OUTPUT_FULL_RANGE_COLOR, &v))
+        o.full_range = (v != 0) ? 1u : 0u;
     o.in_format = pf; o.in_slot_count = 2;
-    alog("ENC_OPEN codec=%u %ux%u %u/%u rc=%u br=%u peak=%u idr=%u fmt=%u", o.codec, o.width, o.height, o.fps_num, o.fps_den, o.rc, o.bitrate, o.peak_bitrate, o.idr_period, o.in_format);
+    alog("ENC_OPEN codec=%u prof=%u %ux%u %u/%u rc=%u br=%u peak=%u idr=%u q=%d fr=%u fmt=%u",
+         o.codec, o.profile, o.width, o.height, o.fps_num, o.fps_den, o.rc, o.bitrate,
+         o.peak_bitrate, o.idr_period, (int)o.quality, o.full_range, o.in_format);
 
     uint32_t len = 0;
     int st = plh_conn_request(conn, PLH_MSG_ENC_OPEN, &o, sizeof o, &orp, sizeof orp, &len, 8000);
     if (st || orp.status != 0 || len < sizeof orp) { alog("ENC_OPEN failed st=%d status=%d", st, orp.status); close_session(); return AMF_CODEC_NOT_SUPPORTED; }
     if (plh_shm_map(&shm, orp.shm_name, orp.shm_size)) { alog("shm_map failed %s", orp.shm_name); sid = orp.session_id; open = true; close_session(); return AMF_FAIL; }
-    shm_ok = true; sid = orp.session_id; open = true; w = o.width; h = o.height; fmt = format; drained = false;
+    shm_ok = true; sid = orp.session_id; open = true;
+
+    bool bounds_ok = orp.in_slot_count > 0 && orp.in_slot_size > 0 && orp.out_size > 0 &&
+                     orp.in_offset <= shm.size &&
+                     (uint64_t)orp.in_slot_count <= (shm.size - orp.in_offset) / orp.in_slot_size &&
+                     orp.out_offset <= shm.size &&
+                     orp.out_size <= shm.size - orp.out_offset;
+    if (!bounds_ok) {
+        alog("ENC_OPEN invalid shm bounds (size=%zu in=%llu+%u*%llu out=%llu+%llu)",
+             shm.size, (unsigned long long)orp.in_offset, orp.in_slot_count,
+             (unsigned long long)orp.in_slot_size, (unsigned long long)orp.out_offset,
+             (unsigned long long)orp.out_size);
+        close_session();
+        return AMF_FAIL;
+    }
+
+    w = (int)o.width; h = (int)o.height; fmt = format; drained = false;
     for (auto b : out) b->Release();
     out.clear(); nframes = 0;   /* new session: first frame is an IDR, slots restart at 0 */
+
+    /* Populate EXTRADATA property (SPS+PPS or VPS+SPS+PPS in Annex B format) */
+    {
+        struct plh_enc_session_ref ref = {};
+        ref.session_id = sid;
+        uint8_t ed[1024];
+        uint32_t edlen = 0;
+        if (plh_conn_request(conn, PLH_MSG_ENC_EXTRADATA, &ref, sizeof ref, ed, sizeof ed, &edlen, 3000) == PLH_OK &&
+            edlen > 0 && edlen <= sizeof ed) {
+            BufferImpl *eb = new BufferImpl;
+            eb->data.assign(ed, ed + edlen);
+            AMFVariantStruct ev; AMFVariantInit(&ev);
+            ev.type = AMF_VARIANT_INTERFACE;
+            ev.pInterface = eb;
+            props_.set(hevc ? AMF_VIDEO_ENCODER_HEVC_EXTRADATA : AMF_VIDEO_ENCODER_EXTRADATA, ev);
+            eb->Release();
+            alog("session %u extradata: %u bytes", sid, edlen);
+        }
+    }
+
     alog("session %u opened (backend %s)", sid, orp.backend);
     return AMF_OK;
 }
 
 AMF_RESULT Encoder::ReInit(amf_int32 width, amf_int32 height)
 {
+    std::lock_guard<std::recursive_mutex> l(mu);
     alog("ReInit %dx%d", width, height);
     AMF_SURFACE_FORMAT f = fmt;
-    { std::lock_guard<std::mutex> l(mu); close_session(); for (auto b : out) b->Release(); out.clear(); nframes = 0; }
-    { AMFVariantStruct z; memset(&z, 0, sizeof z); z.type = AMF_VARIANT_SIZE; z.sizeValue.width = width; z.sizeValue.height = height;
-      props_.set(hevc ? L"HevcFrameSize" : L"FrameSize", z); }
+    close_session();
+    for (auto b : out) b->Release();
+    out.clear(); nframes = 0; drained = false;
+    AMFVariantStruct z; AMFVariantInit(&z);
+    z.type = AMF_VARIANT_SIZE; z.sizeValue.width = width; z.sizeValue.height = height;
+    props_.set(hevc ? L"HevcFrameSize" : L"FrameSize", z);
     return Init(f, width, height);
 }
-AMF_RESULT Encoder::Terminate() { alog("Terminate"); std::lock_guard<std::mutex> l(mu); close_session(); return AMF_OK; }
+
+AMF_RESULT Encoder::Terminate()
+{
+    alog("Terminate");
+    std::lock_guard<std::recursive_mutex> l(mu);
+    close_session();
+    for (auto b : out) b->Release();
+    out.clear();
+    for (int i = 0; i < 2; i++) {
+        if (stage[i]) { stage[i]->Release(); stage[i] = nullptr; }
+        stage_dev[i] = nullptr;
+        memset(&stage_desc[i], 0, sizeof stage_desc[i]);
+    }
+    stage_idx = 0;
+    drained = false;
+    return AMF_OK;
+}
 
 /* The frame sent to the bridge must be exactly the session size. When the source is smaller (texture/surface
  * not yet resized after a display switch) the missing area is filled with black instead of failing the frame. */
@@ -534,10 +1084,12 @@ static void pad_black(uint8_t *slot, uint32_t stride, uint64_t uvoff, bool nv12,
 {
     if (cw >= w && ch >= h) return;
     if (nv12) {
+        uint32_t uvw = (w + 1u) & ~1u;
+        uint32_t uvcw = cw < uvw ? cw : uvw;
         for (uint32_t y = 0; y < h; y++) if (y >= ch) memset(slot + (size_t)y * stride, 16, w); else if (cw < w) memset(slot + (size_t)y * stride + cw, 16, w - cw);
         for (uint32_t y = 0; y < (h + 1) / 2; y++) {
             uint8_t *row = slot + uvoff + (size_t)y * stride;
-            if (y >= (ch + 1) / 2) memset(row, 128, w); else if (cw < w) memset(row + cw, 128, w - cw);
+            if (y >= (ch + 1) / 2) memset(row, 128, uvw); else if (uvcw < uvw) memset(row + uvcw, 128, uvw - uvcw);
         }
     } else {
         for (uint32_t y = 0; y < h; y++) {
@@ -548,41 +1100,74 @@ static void pad_black(uint8_t *slot, uint32_t stride, uint64_t uvoff, bool nv12,
     }
 }
 
-AMF_RESULT Encoder::read_texture(SurfaceImpl *s, uint8_t *slot, uint32_t stride, uint32_t *uvoff, uint32_t *pf, uint32_t *rw, uint32_t *rh)
+struct DX11LockGuard {
+    Context *c;
+    explicit DX11LockGuard(Context *ctx_) : c(ctx_) { c->LockDX11(); }
+    ~DX11LockGuard() { c->UnlockDX11(); }
+};
+
+AMF_RESULT Encoder::read_texture(SurfaceImpl *s, uint8_t *slot, uint32_t stride, uint64_t *uvoff, uint32_t *pf, uint32_t *rw, uint32_t *rh)
 {
     ID3D11Texture2D *src = s->tex; D3D11_TEXTURE2D_DESC d; src->GetDesc(&d);
+    uint32_t pixfmt = 0;
+    switch (d.Format) {
+    case DXGI_FORMAT_NV12:
+        pixfmt = PLH_FMT_NV12; break;
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        pixfmt = PLH_FMT_BGRA8; break;
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+        pixfmt = PLH_FMT_BGRX8; break;
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        pixfmt = PLH_FMT_RGBA8; break;
+    default:
+        return AMF_SURFACE_FORMAT_NOT_SUPPORTED;
+    }
+
     ID3D11Device *dev = nullptr; src->GetDevice(&dev); if (!dev) return AMF_DIRECTX_FAILED;
     ID3D11DeviceContext *dc = nullptr; dev->GetImmediateContext(&dc);
-    if (!stage || stage_desc.Width != d.Width || stage_desc.Height != d.Height || stage_desc.Format != d.Format) {
-        if (stage) { stage->Release(); stage = nullptr; }
-        D3D11_TEXTURE2D_DESC sd = d; sd.Usage = D3D11_USAGE_STAGING; sd.BindFlags = 0; sd.MiscFlags = 0; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        sd.MipLevels = 1; sd.ArraySize = 1; sd.SampleDesc.Count = 1; sd.SampleDesc.Quality = 0;
-        HRESULT hr = dev->CreateTexture2D(&sd, NULL, &stage);
-        if (FAILED(hr)) { alog("staging CreateTexture2D 0x%lx", (unsigned long)hr); dc->Release(); dev->Release(); return AMF_DIRECTX_FAILED; }
-        stage_desc = sd;
-    }
-    dc->CopySubresourceRegion(stage, 0, 0, 0, 0, src, 0, NULL);
-    D3D11_MAPPED_SUBRESOURCE m;
-    HRESULT hr = dc->Map(stage, 0, D3D11_MAP_READ, 0, &m);
+    if (!dc) { dev->Release(); return AMF_DIRECTX_FAILED; }
+
     AMF_RESULT r = AMF_OK;
-    if (FAILED(hr)) { alog("Map 0x%lx", (unsigned long)hr); r = AMF_DIRECTX_FAILED; }
-    else {
-        uint32_t cw = d.Width < (uint32_t)w ? d.Width : (uint32_t)w, ch = d.Height < (uint32_t)h ? d.Height : (uint32_t)h;
-        *rw = cw; *rh = ch;
-        const uint8_t *p = (const uint8_t *)m.pData;
-        if (d.Format == DXGI_FORMAT_NV12) {
-            for (uint32_t y = 0; y < ch; y++) memcpy(slot + (size_t)y * stride, p + (size_t)y * m.RowPitch, cw);
-            *uvoff = stride * (uint32_t)h;
-            const uint8_t *uv = p + (size_t)m.RowPitch * d.Height;
-            for (uint32_t y = 0; y < (ch + 1) / 2; y++) memcpy(slot + *uvoff + (size_t)y * stride, uv + (size_t)y * m.RowPitch, cw);
-            *pf = PLH_FMT_NV12;
-        } else {
-            for (uint32_t y = 0; y < ch; y++) memcpy(slot + (size_t)y * stride, p + (size_t)y * m.RowPitch, (size_t)cw * 4);
-            *uvoff = 0; *pf = d.Format == DXGI_FORMAT_B8G8R8A8_UNORM ? PLH_FMT_BGRA8 : PLH_FMT_RGBA8;
+    {
+        DX11LockGuard dxlock(ctx);
+        int idx = stage_idx;
+        stage_idx ^= 1;
+        if (!stage[idx] || stage_dev[idx] != dev || stage_desc[idx].Width != d.Width ||
+            stage_desc[idx].Height != d.Height || stage_desc[idx].Format != d.Format) {
+            if (stage[idx]) { stage[idx]->Release(); stage[idx] = nullptr; stage_dev[idx] = nullptr; }
+            D3D11_TEXTURE2D_DESC sd = d; sd.Usage = D3D11_USAGE_STAGING; sd.BindFlags = 0; sd.MiscFlags = 0; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            sd.MipLevels = 1; sd.ArraySize = 1; sd.SampleDesc.Count = 1; sd.SampleDesc.Quality = 0;
+            HRESULT hr = dev->CreateTexture2D(&sd, NULL, &stage[idx]);
+            if (FAILED(hr)) { alog("staging[%d] CreateTexture2D 0x%lx", idx, (unsigned long)hr); dc->Release(); dev->Release(); return AMF_DIRECTX_FAILED; }
+            stage_desc[idx] = sd;
+            stage_dev[idx] = dev;
         }
-        dc->Unmap(stage, 0);
-        pad_black(slot, stride, *uvoff, d.Format == DXGI_FORMAT_NV12, cw, ch, (uint32_t)w, (uint32_t)h);
-        *rw = (uint32_t)w; *rh = (uint32_t)h;
+        dc->CopySubresourceRegion(stage[idx], 0, 0, 0, 0, src, 0, NULL);
+        D3D11_MAPPED_SUBRESOURCE m;
+        HRESULT hr = dc->Map(stage[idx], 0, D3D11_MAP_READ, 0, &m);
+        if (FAILED(hr)) { alog("Map 0x%lx", (unsigned long)hr); r = AMF_DIRECTX_FAILED; }
+        else {
+            uint32_t cw = d.Width < (uint32_t)w ? d.Width : (uint32_t)w, ch = d.Height < (uint32_t)h ? d.Height : (uint32_t)h;
+            const uint8_t *p = (const uint8_t *)m.pData;
+            if (pixfmt == PLH_FMT_NV12) {
+                for (uint32_t y = 0; y < ch; y++) memcpy(slot + (size_t)y * stride, p + (size_t)y * m.RowPitch, cw);
+                *uvoff = (uint64_t)stride * (uint32_t)h;
+                const uint8_t *uv = p + (size_t)m.RowPitch * d.Height;
+                uint32_t uv_cw = (cw + 1u) & ~1u;
+                if (uv_cw > m.RowPitch) uv_cw = m.RowPitch;
+                for (uint32_t y = 0; y < (ch + 1) / 2; y++) memcpy(slot + *uvoff + (size_t)y * stride, uv + (size_t)y * m.RowPitch, uv_cw);
+            } else {
+                for (uint32_t y = 0; y < ch; y++) memcpy(slot + (size_t)y * stride, p + (size_t)y * m.RowPitch, (size_t)cw * 4);
+                *uvoff = 0;
+            }
+            *pf = pixfmt;
+            dc->Unmap(stage[idx], 0);
+            pad_black(slot, stride, *uvoff, pixfmt == PLH_FMT_NV12, cw, ch, (uint32_t)w, (uint32_t)h);
+            *rw = (uint32_t)w; *rh = (uint32_t)h;
+        }
     }
     dc->Release(); dev->Release();
     return r;
@@ -590,55 +1175,137 @@ AMF_RESULT Encoder::read_texture(SurfaceImpl *s, uint8_t *slot, uint32_t stride,
 
 AMF_RESULT Encoder::SubmitInput(AMFData *data)
 {
+    std::lock_guard<std::recursive_mutex> l(mu);
     if (!data) { alog("SubmitInput(NULL) = end of stream"); drained = true; return AMF_OK; }
-    std::lock_guard<std::mutex> l(mu);
     if (!open) return AMF_NOT_INITIALIZED;
     AMFSurface *sf = nullptr;
     if (data->QueryInterface(AMFSurface::IID(), (void **)&sf) != AMF_OK) { alog("SubmitInput: not a surface"); return AMF_INVALID_DATA_TYPE; }
-    SurfaceImpl *s = static_cast<SurfaceImpl *>(sf);   /* nos surfaces uniquement */
-    uint8_t *shmb = (uint8_t *)shm.ptr; uint8_t *slot = shmb + orp.in_offset + (nframes % orp.in_slot_count) * orp.in_slot_size;
-    uint32_t slotno = (uint32_t)(nframes % orp.in_slot_count);
-    struct plh_enc_frame fr; memset(&fr, 0, sizeof fr);
-    fr.session_id = sid; fr.source = PLH_ENC_SRC_SLOT; fr.slot = slotno; fr.stride = orp.in_stride; fr.pts = (uint64_t)s->GetPts();
-    AMF_RESULT r = AMF_OK;
-    if (s->mem == AMF_MEMORY_DX11 && s->tex) {
-        uint32_t uvo = 0;
-        r = read_texture(s, slot, orp.in_stride, &uvo, &fr.format, &fr.width, &fr.height);
-        fr.uv_offset = uvo;
-    } else if (s->mem == AMF_MEMORY_HOST && !s->planes.empty()) {
-        uint32_t cw = (uint32_t)(s->w < w ? s->w : w), ch = (uint32_t)(s->h < h ? s->h : h);
-        fr.width = (uint32_t)w; fr.height = (uint32_t)h;
-        if (s->fmt == AMF_SURFACE_NV12) {
-            fr.format = PLH_FMT_NV12; fr.uv_offset = (uint64_t)orp.in_stride * h;
-            for (uint32_t y = 0; y < ch; y++) memcpy(slot + (size_t)y * orp.in_stride, (uint8_t *)s->planes[0]->ptr + (size_t)y * s->planes[0]->pitch, cw);
-            for (uint32_t y = 0; y < (ch + 1) / 2; y++) memcpy(slot + fr.uv_offset + (size_t)y * orp.in_stride, (uint8_t *)s->planes[1]->ptr + (size_t)y * s->planes[1]->pitch, cw);
-        } else {
-            fr.format = s->fmt == AMF_SURFACE_BGRA ? PLH_FMT_BGRA8 : PLH_FMT_RGBA8;
-            for (uint32_t y = 0; y < ch; y++) memcpy(slot + (size_t)y * orp.in_stride, (uint8_t *)s->planes[0]->ptr + (size_t)y * s->planes[0]->pitch, (size_t)cw * 4);
-        }
-        pad_black(slot, orp.in_stride, fr.uv_offset, s->fmt == AMF_SURFACE_NV12, cw, ch, (uint32_t)w, (uint32_t)h);
-    } else r = AMF_NOT_SUPPORTED;
-    if (r != AMF_OK) { alog("SubmitInput: surface read failed %d (mem=%d)", (int)r, (int)s->mem); sf->Release(); return r; }
+    SurfaceImpl *s = static_cast<SurfaceImpl *>(sf);   /* our surfaces only */
 
     /* forced IDR: property of the surface or of the component */
-    int64_t ft = 0; AMFVariantStruct vv; bool force = false;
-    const wchar_t *fk = hevc ? L"HevcForcePictureType" : L"ForcePictureType";
-    if (s->props_.geti(fk, &ft) && ft == AMF_VIDEO_ENCODER_PICTURE_TYPE_IDR) force = true;
-    if (props_.geti(fk, &ft)) { if (ft == AMF_VIDEO_ENCODER_PICTURE_TYPE_IDR) force = true; props_.set(fk, [] { AMFVariantStruct z; memset(&z, 0, sizeof z); z.type = AMF_VARIANT_INT64; return z; }()); }
-    (void)vv;
-    if (force) fr.flags |= PLH_ENC_FRAME_F_FORCE_IDR;
-    if (nframes == 0) fr.flags |= PLH_ENC_FRAME_F_FORCE_IDR;
+    int64_t ft = 0; bool force = false;
+    const wchar_t *fk = hevc ? AMF_VIDEO_ENCODER_HEVC_FORCE_PICTURE_TYPE : AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE;
+    auto is_forced_key = [this](int64_t t) {
+        return hevc
+            ? (t == AMF_VIDEO_ENCODER_HEVC_PICTURE_TYPE_IDR || t == AMF_VIDEO_ENCODER_HEVC_PICTURE_TYPE_I)
+            : (t == AMF_VIDEO_ENCODER_PICTURE_TYPE_IDR || t == AMF_VIDEO_ENCODER_PICTURE_TYPE_I);
+    };
+    if (s->props_.geti(fk, &ft) && is_forced_key(ft)) force = true;
+    if (hevc) {
+        if (s->props_.geti(AMF_VIDEO_ENCODER_HEVC_INSERT_HEADER, &ft) && ft != 0) force = true;
+    } else {
+        if ((s->props_.geti(AMF_VIDEO_ENCODER_INSERT_SPS, &ft) && ft != 0) ||
+            (s->props_.geti(AMF_VIDEO_ENCODER_INSERT_PPS, &ft) && ft != 0))
+            force = true;
+    }
+    if (props_.geti(fk, &ft)) {
+        if (is_forced_key(ft)) force = true;
+        AMFVariantStruct z; AMFVariantInit(&z); z.type = AMF_VARIANT_INT64;
+        props_.set(fk, z);
+    }
+    uint32_t enc_flags = (force || nframes == 0) ? PLH_ENC_FRAME_F_FORCE_IDR : 0u;
+    amf_pts dur = s->GetDuration();
+    uint8_t *shmb = (uint8_t *)shm.ptr;
 
-    struct plh_enc_frame_reply rr; uint32_t len = 0;
-    int st = plh_conn_request(conn, PLH_MSG_ENC_FRAME, &fr, sizeof fr, &rr, sizeof rr, &len, 5000);
+    struct plh_enc_frame_reply rr = {};
+    uint32_t len = 0;
+    bool encoded = false;
+
+    /* Zero-copy / direct capture handoff path for tagged DXGI capture textures */
+    if (s->mem == AMF_MEMORY_DX11 && s->tex && direct_capture_enabled()) {
+        struct plh_cap_frame_tag tag = {};
+        UINT ts = sizeof(tag);
+        if (SUCCEEDED(s->tex->GetPrivateData(PLH_CAP_FRAME_TAG_GUID, &ts, &tag)) &&
+            ts == sizeof(tag) && tag.frame_id != 0 &&
+            tag.width == (uint32_t)w && tag.height == (uint32_t)h) {
+            struct plh_enc_frame cfr = {};
+            cfr.session_id = sid;
+            cfr.source = PLH_ENC_SRC_CAPTURE;
+            cfr.flags = enc_flags;
+            cfr.width = tag.width;
+            cfr.height = tag.height;
+            cfr.format = tag.format;
+            cfr.capture_frame_id = tag.frame_id;
+            cfr.pts = (uint64_t)s->GetPts();
+            int cst = plh_conn_request(conn, PLH_MSG_ENC_FRAME, &cfr, sizeof cfr, &rr, sizeof rr, &len, 5000);
+            if (cst == PLH_OK && rr.status == 0 && len >= sizeof rr) {
+                encoded = true;
+            } else {
+                alog("ENC_FRAME direct capture id=%llu failed (st=%d status=%d), falling back to readback",
+                     (unsigned long long)tag.frame_id, cst, rr.status);
+            }
+        }
+    }
+
+    if (!encoded) {
+        bool is_nv12 = (s->fmt == AMF_SURFACE_NV12);
+        if (s->mem == AMF_MEMORY_DX11 && s->tex) {
+            D3D11_TEXTURE2D_DESC td; s->tex->GetDesc(&td);
+            is_nv12 = (td.Format == DXGI_FORMAT_NV12);
+        }
+        uint32_t sw = (uint32_t)w, sh = (uint32_t)h;
+        uint32_t stride = (sw * (is_nv12 ? 1u : 4u) + 255u) & ~255u;
+        uint64_t need = is_nv12
+            ? (uint64_t)stride * ((uint64_t)sh + ((uint64_t)sh + 1u) / 2u)
+            : (uint64_t)stride * (uint64_t)sh;
+        if (need > orp.in_slot_size) {
+            alog("SubmitInput: frame needs %llu bytes > slot size %llu",
+                 (unsigned long long)need, (unsigned long long)orp.in_slot_size);
+            sf->Release();
+            return AMF_OUT_OF_RANGE;
+        }
+
+        uint32_t slotno = (uint32_t)(nframes % orp.in_slot_count);
+        uint8_t *slot = shmb + orp.in_offset + (uint64_t)slotno * orp.in_slot_size;
+        struct plh_enc_frame fr; memset(&fr, 0, sizeof fr);
+        fr.session_id = sid; fr.source = PLH_ENC_SRC_SLOT; fr.slot = slotno; fr.flags = enc_flags;
+        fr.stride = stride; fr.pts = (uint64_t)s->GetPts();
+        AMF_RESULT r = AMF_OK;
+        if (s->mem == AMF_MEMORY_DX11 && s->tex) {
+            r = read_texture(s, slot, stride, &fr.uv_offset, &fr.format, &fr.width, &fr.height);
+        } else if (s->mem == AMF_MEMORY_HOST && !s->planes.empty()) {
+            uint32_t cw = (uint32_t)(s->w < w ? s->w : w), ch = (uint32_t)(s->h < h ? s->h : h);
+            fr.width = sw; fr.height = sh;
+            if (s->fmt == AMF_SURFACE_NV12) {
+                if (s->planes.size() < 2 || !s->planes[0]->ptr || !s->planes[1]->ptr) {
+                    r = AMF_INVALID_ARG;
+                } else {
+                    fr.format = PLH_FMT_NV12; fr.uv_offset = (uint64_t)stride * sh;
+                    for (uint32_t y = 0; y < ch; y++) memcpy(slot + (size_t)y * stride, (uint8_t *)s->planes[0]->ptr + (size_t)y * s->planes[0]->pitch, cw);
+                    uint32_t uv_cw = (cw + 1u) & ~1u;
+                    if (uv_cw > (uint32_t)s->planes[1]->pitch) uv_cw = (uint32_t)s->planes[1]->pitch;
+                    for (uint32_t y = 0; y < (ch + 1) / 2; y++) memcpy(slot + fr.uv_offset + (size_t)y * stride, (uint8_t *)s->planes[1]->ptr + (size_t)y * s->planes[1]->pitch, uv_cw);
+                    pad_black(slot, stride, fr.uv_offset, true, cw, ch, sw, sh);
+                }
+            } else {
+                if (!s->planes[0]->ptr) {
+                    r = AMF_INVALID_ARG;
+                } else {
+                    fr.format = s->fmt == AMF_SURFACE_BGRA ? PLH_FMT_BGRA8 : PLH_FMT_RGBA8;
+                    for (uint32_t y = 0; y < ch; y++) memcpy(slot + (size_t)y * stride, (uint8_t *)s->planes[0]->ptr + (size_t)y * s->planes[0]->pitch, (size_t)cw * 4);
+                    pad_black(slot, stride, fr.uv_offset, false, cw, ch, sw, sh);
+                }
+            }
+        } else r = AMF_NOT_SUPPORTED;
+        if (r != AMF_OK) { alog("SubmitInput: surface read failed %d (mem=%d)", (int)r, (int)s->mem); sf->Release(); return r; }
+
+        int st = plh_conn_request(conn, PLH_MSG_ENC_FRAME, &fr, sizeof fr, &rr, sizeof rr, &len, 5000);
+        if (st || rr.status != 0 || len < sizeof rr) { sf->Release(); alog("ENC_FRAME failed st=%d status=%d", st, rr.status); return AMF_FAIL; }
+    }
     sf->Release();
-    if (st || rr.status != 0 || len < sizeof rr) { alog("ENC_FRAME failed st=%d status=%d", st, rr.status); return AMF_FAIL; }
+    if (rr.size > orp.out_size) {
+        alog("ENC_FRAME reply size %llu > out_size %llu", (unsigned long long)rr.size, (unsigned long long)orp.out_size);
+        return AMF_FAIL;
+    }
     BufferImpl *b = new BufferImpl;
     b->data.assign(shmb + orp.out_offset, shmb + orp.out_offset + rr.size);
     b->pts = (amf_pts)rr.pts;
-    AMFVariantStruct t; memset(&t, 0, sizeof t); t.type = AMF_VARIANT_INT64;
-    t.int64Value = rr.keyframe ? 0 : 2; /* *_OUTPUT_DATA_TYPE_IDR = 0 ; P = 2 (H.264) ; HEVC : IDR 0, I 1, P 2 */
-    b->props_.set(hevc ? L"HevcOutputDataType" : L"OutputDataType", t);
+    b->dur = dur;
+    AMFVariantStruct t; AMFVariantInit(&t); t.type = AMF_VARIANT_INT64;
+    t.int64Value = rr.keyframe
+        ? (hevc ? (amf_int64)AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE_IDR : (amf_int64)AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_IDR)
+        : (hevc ? (amf_int64)AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE_P : (amf_int64)AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_P);
+    b->props_.set(hevc ? AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE : AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE, t);
     out.push_back(b);
     nframes++;
     if (nframes <= 3 || nframes % 600 == 0) alog("frame %llu: %llu bytes key=%u encode=%lluus", (unsigned long long)nframes, (unsigned long long)rr.size, rr.keyframe, (unsigned long long)(rr.encode_ns / 1000));
@@ -648,13 +1315,13 @@ AMF_RESULT Encoder::SubmitInput(AMFData *data)
 AMF_RESULT Encoder::QueryOutput(AMFData **pp)
 {
     if (!pp) return AMF_INVALID_POINTER;
-    std::lock_guard<std::mutex> l(mu);
+    std::lock_guard<std::recursive_mutex> l(mu);
     if (out.empty()) { *pp = nullptr; return drained ? AMF_EOF : AMF_REPEAT; }
     BufferImpl *b = out.front(); out.pop_front();
     *pp = b; return AMF_OK;
 }
 
-/* ------------------------------------------------------------------------ fabrique */
+/* ------------------------------------------------------------------------ factory */
 struct Factory : AMFFactory {
     const wchar_t *cache = L"";
     AMF_RESULT AMF_STD_CALL CreateContext(AMFContext **pp) override { alog("CreateContext"); if (!pp) return AMF_INVALID_POINTER; *pp = new Context; return AMF_OK; }
@@ -691,8 +1358,8 @@ __declspec(dllexport) AMF_RESULT AMF_CDECL_CALL AMFInit(amf_uint64 version, AMFF
 }
 }
 
-BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID)
+BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID)
 {
-    if (reason == DLL_PROCESS_ATTACH) alog("amfrt64.dll loaded (plh-encodeur N3)");
+    if (reason == DLL_PROCESS_ATTACH) DisableThreadLibraryCalls(hinst);
     return TRUE;
 }

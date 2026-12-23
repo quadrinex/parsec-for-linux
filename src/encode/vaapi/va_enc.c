@@ -32,6 +32,7 @@ struct plh_surface {
     VASurfaceID id;
     int         rgb;      /* needs VPP */
     uint32_t    fourcc;
+    uint32_t    va_fourcc;
     uint32_t    w, h;
 };
 
@@ -41,10 +42,11 @@ typedef struct va_enc {
     VADisplay   dpy;
     plh_enc_params p;
     VAProfile   profile;
+    VAEntrypoint ep;
     VAConfigID  cfg, vpp_cfg;
     VAContextID ctx, vpp_ctx;
     VASurfaceID recon[NREF];
-    VASurfaceID nv12;          /* cible VPP */
+    VASurfaceID nv12;          /* VPP target */
     VABufferID  coded;
     uint32_t    coded_size;
     uint32_t    aw, ah;        /* aligned sizes */
@@ -52,16 +54,18 @@ typedef struct va_enc {
     uint64_t    frame_index;
     uint32_t    frames_since_idr;
     uint32_t    idr_count;
-    int         cur;           /* index recon courant */
+    int         cur;           /* current recon index */
     int         params_dirty;
     /* output buffer */
     uint8_t    *out;
     size_t      out_cap;
-    /* attributs HEVC */
+    /* HEVC attributes */
     VAConfigAttribValEncHEVCFeatures   hevc_feat;
     VAConfigAttribValEncHEVCBlockSizes hevc_bs;
     plh_hdr_cfg hdr;
     int         radeonsi;      /* quality_level = Mesa bit field */
+    int         has_packed_picture;
+    int         vbv_auto;
 } va_enc;
 
 #define E(x) ((va_enc *)(x))
@@ -96,6 +100,7 @@ static VADisplay open_display(const char *dev, int *pfd)
 static int has_entry(VADisplay d, VAProfile prof, VAEntrypoint ep)
 {
     int n = vaMaxNumEntrypoints(d);
+    if (n <= 0) return 0;
     VAEntrypoint *eps = calloc((size_t)n, sizeof *eps);
     int found = 0;
     if (eps && vaQueryConfigEntrypoints(d, prof, eps, &n) == VA_STATUS_SUCCESS)
@@ -104,12 +109,19 @@ static int has_entry(VADisplay d, VAProfile prof, VAEntrypoint ep)
     return found;
 }
 
-static void max_size(VADisplay d, VAProfile prof, uint32_t *w, uint32_t *h)
+static VAEntrypoint pick_enc_entry(VADisplay d, VAProfile prof)
+{
+    if (has_entry(d, prof, VAEntrypointEncSlice)) return VAEntrypointEncSlice;
+    if (has_entry(d, prof, VAEntrypointEncSliceLP)) return VAEntrypointEncSliceLP;
+    return (VAEntrypoint)0;
+}
+
+static void max_size(VADisplay d, VAProfile prof, VAEntrypoint ep, uint32_t *w, uint32_t *h)
 {
     VAConfigAttrib a[2] = { { .type = VAConfigAttribMaxPictureWidth },
                             { .type = VAConfigAttribMaxPictureHeight } };
     *w = *h = 0;
-    if (vaGetConfigAttributes(d, prof, VAEntrypointEncSlice, a, 2) == VA_STATUS_SUCCESS) {
+    if (vaGetConfigAttributes(d, prof, ep, a, 2) == VA_STATUS_SUCCESS) {
         if (a[0].value != VA_ATTRIB_NOT_SUPPORTED) *w = a[0].value;
         if (a[1].value != VA_ATTRIB_NOT_SUPPORTED) *h = a[1].value;
     }
@@ -122,13 +134,20 @@ static int va_query_caps(const char *device, plh_enc_caps *c)
     if (!d) return -1;
     memset(c, 0, sizeof *c);
     snprintf(c->name, sizeof c->name, "vaapi");
-    snprintf(c->device, sizeof c->device, "%s", vaQueryVendorString(d));
-    c->h264 = has_entry(d, VAProfileH264High, VAEntrypointEncSlice) ||
-              has_entry(d, VAProfileH264ConstrainedBaseline, VAEntrypointEncSlice);
-    c->hevc = has_entry(d, VAProfileHEVCMain, VAEntrypointEncSlice);
-    c->av1  = has_entry(d, VAProfileAV1Profile0, VAEntrypointEncSlice);
-    if (c->h264) max_size(d, VAProfileH264High, &c->h264_max_w, &c->h264_max_h);
-    if (c->hevc) max_size(d, VAProfileHEVCMain, &c->hevc_max_w, &c->hevc_max_h);
+    const char *vs = vaQueryVendorString(d);
+    snprintf(c->device, sizeof c->device, "%s", vs ? vs : "vaapi");
+    VAProfile h264_prof = VAProfileH264High;
+    VAEntrypoint h264_ep = pick_enc_entry(d, VAProfileH264High);
+    if (!h264_ep) {
+        h264_prof = VAProfileH264ConstrainedBaseline;
+        h264_ep = pick_enc_entry(d, VAProfileH264ConstrainedBaseline);
+    }
+    VAEntrypoint hevc_ep = pick_enc_entry(d, VAProfileHEVCMain);
+    c->h264 = h264_ep != 0;
+    c->hevc = hevc_ep != 0;
+    c->av1  = pick_enc_entry(d, VAProfileAV1Profile0) != 0;
+    if (c->h264) max_size(d, h264_prof, h264_ep, &c->h264_max_w, &c->h264_max_h);
+    if (c->hevc) max_size(d, VAProfileHEVCMain, hevc_ep, &c->hevc_max_w, &c->hevc_max_h);
     c->dmabuf_import = 1;
     c->rgb_input = has_entry(d, VAProfileNone, VAEntrypointVideoProc);
     vaTerminate(d);
@@ -194,8 +213,17 @@ static void va_destroy(plh_encoder *pe)
 static plh_encoder *va_create(const char *device, const plh_enc_params *pin,
                               char *err, size_t errlen)
 {
+    if (!pin || pin->width == 0 || pin->height == 0 || pin->width > 16384 || pin->height > 16384) {
+        if (err && errlen)
+            snprintf(err, errlen, "vaapi: invalid dimensions (%ux%u)",
+                     pin ? pin->width : 0, pin ? pin->height : 0);
+        return NULL;
+    }
     va_enc *e = calloc(1, sizeof *e);
-    if (!e) return NULL;
+    if (!e) {
+        if (err && errlen) snprintf(err, errlen, "vaapi: out of memory");
+        return NULL;
+    }
     e->base.be = &plh_enc_backend_vaapi;
     e->fd = -1;
     e->cfg = e->vpp_cfg = VA_INVALID_ID;
@@ -204,18 +232,28 @@ static plh_encoder *va_create(const char *device, const plh_enc_params *pin,
     e->nv12 = VA_INVALID_SURFACE;
     for (int i = 0; i < NREF; i++) e->recon[i] = VA_INVALID_SURFACE;
     e->p = *pin;
+    e->vbv_auto = (pin->vbv_size == 0);
     plh_enc_params *p = &e->p;
     if (!p->fps_num) { p->fps_num = 60; p->fps_den = 1; }
     if (!p->fps_den) p->fps_den = 1;
+    if (p->fps_num > 65535) p->fps_num = 65535;
+    if (p->fps_den > 65535) p->fps_den = 65535;
     if (!p->qp_i) p->qp_i = 26;
     if (!p->qp_p) p->qp_p = p->qp_i;
-    if (p->rc != PLH_RC_CQP && !p->bitrate) p->bitrate = 20000000;
-    if (!p->peak_bitrate || p->peak_bitrate < p->bitrate) p->peak_bitrate = p->bitrate;
-    if (!p->vbv_size) p->vbv_size = (uint32_t)((uint64_t)p->bitrate * p->fps_den * 4 / p->fps_num);
+    if (p->rc != PLH_RC_CQP) {
+        if (!p->bitrate) p->bitrate = 20000000;
+        if (!p->peak_bitrate || p->peak_bitrate < p->bitrate) p->peak_bitrate = p->bitrate;
+        if (!p->vbv_size) {
+            uint64_t vbv = (uint64_t)p->bitrate * p->fps_den * 4 / p->fps_num;
+            if (vbv < 1) vbv = 1;
+            if (vbv > UINT32_MAX) vbv = UINT32_MAX;
+            p->vbv_size = (uint32_t)vbv;
+        }
+    }
 
     e->dpy = open_display(device, &e->fd);
     if (!e->dpy) {
-        plh_enc_seterr(&e->base, "vaapi: impossible d'ouvrir %s", default_device(device));
+        plh_enc_seterr(&e->base, "vaapi: failed to open %s", default_device(device));
         goto fail;
     }
 
@@ -236,12 +274,13 @@ static plh_encoder *va_create(const char *device, const plh_enc_params *pin,
         e->aw = (p->width + 15) & ~15u;
         e->ah = (p->height + 15) & ~15u;
     }
-    if (!has_entry(e->dpy, e->profile, VAEntrypointEncSlice)) {
+    e->ep = pick_enc_entry(e->dpy, e->profile);
+    if (!e->ep) {
         plh_enc_seterr(&e->base, "vaapi: profile %d not supported for encoding", p->profile);
         goto fail;
     }
     uint32_t mw, mh;
-    max_size(e->dpy, e->profile, &mw, &mh);
+    max_size(e->dpy, e->profile, e->ep, &mw, &mh);
     if ((mw && p->width > mw) || (mh && p->height > mh)) {
         plh_enc_seterr(&e->base, "vaapi: %ux%u exceeds the driver maximum %ux%u for this codec",
                        p->width, p->height, mw, mh);
@@ -258,11 +297,15 @@ static plh_encoder *va_create(const char *device, const plh_enc_params *pin,
     };
     {
         VAConfigAttrib q = at[4];
-        vaGetConfigAttributes(e->dpy, e->profile, VAEntrypointEncSlice, &q, 1);
+        vaGetConfigAttributes(e->dpy, e->profile, e->ep, &q, 1);
         uint32_t want = VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_SLICE;
         if (q.value == VA_ATTRIB_NOT_SUPPORTED || (q.value & want) != want) {
             plh_enc_seterr(&e->base, "vaapi: packed headers not supported (0x%x)", q.value);
             goto fail;
+        }
+        if (q.value & VA_ENC_PACKED_HEADER_PICTURE) {
+            want |= VA_ENC_PACKED_HEADER_PICTURE;
+            e->has_packed_picture = 1;
         }
         at[2] = (VAConfigAttrib){ .type = VAConfigAttribEncPackedHeaders, .value = want };
     }
@@ -270,11 +313,11 @@ static plh_encoder *va_create(const char *device, const plh_enc_params *pin,
     if (p->codec == PLH_CODEC_HEVC) {
         VAConfigAttrib q[2] = { { .type = VAConfigAttribEncHEVCFeatures },
                                 { .type = VAConfigAttribEncHEVCBlockSizes } };
-        vaGetConfigAttributes(e->dpy, e->profile, VAEntrypointEncSlice, q, 2);
+        vaGetConfigAttributes(e->dpy, e->profile, e->ep, q, 2);
         e->hevc_feat.value = q[0].value != VA_ATTRIB_NOT_SUPPORTED ? q[0].value : 0;
         e->hevc_bs.value   = q[1].value != VA_ATTRIB_NOT_SUPPORTED ? q[1].value : 0;
     }
-    VACHK(e, vaCreateConfig(e->dpy, e->profile, VAEntrypointEncSlice, at, nat, &e->cfg));
+    VACHK(e, vaCreateConfig(e->dpy, e->profile, e->ep, at, nat, &e->cfg));
 
     VASurfaceID tmp[NREF + 1];
     VACHK(e, vaCreateSurfaces(e->dpy, VA_RT_FORMAT_YUV420, e->aw, e->ah, tmp, NREF + 1, NULL, 0));
@@ -330,7 +373,7 @@ static plh_encoder *va_create(const char *device, const plh_enc_params *pin,
     return &e->base;
 
 fail:
-    if (err) snprintf(err, errlen, "%s", e->base.err);
+    if (err && errlen) snprintf(err, errlen, "%s", e->base.err);
     va_destroy(&e->base);
     return NULL;
 }
@@ -354,6 +397,12 @@ static int drm_to_va(uint32_t f, uint32_t *vaf, uint32_t *rt, int *rgb)
 static plh_surface *va_import(plh_encoder *pe, const plh_dmabuf *b)
 {
     va_enc *e = E(pe);
+    if (!b || b->num_planes < 1 || b->num_planes > 4 ||
+        b->width == 0 || b->height == 0 || b->width > 65535 || b->height > 65535) {
+        plh_enc_seterr(pe, "vaapi: invalid DMA-BUF dimensions/planes (%ux%u, %d)",
+                       b ? b->width : 0, b ? b->height : 0, b ? b->num_planes : 0);
+        return NULL;
+    }
     uint32_t vaf, rt;
     int rgb;
     if (drm_to_va(b->drm_fourcc, &vaf, &rt, &rgb)) {
@@ -369,6 +418,10 @@ static plh_surface *va_import(plh_encoder *pe, const plh_dmabuf *b)
     d.layers[0].drm_format = b->drm_fourcc;
     d.layers[0].num_planes = (uint32_t)b->num_planes;
     for (int i = 0; i < b->num_planes; i++) {
+        if (b->fd[i] < 0) {
+            plh_enc_seterr(pe, "vaapi: invalid DMA-BUF fd for plane %d", i);
+            return NULL;
+        }
         int obj = -1;
         for (uint32_t j = 0; j < d.num_objects; j++)
             if (d.objects[j].fd == b->fd[i]) obj = (int)j;
@@ -391,7 +444,7 @@ static plh_surface *va_import(plh_encoder *pe, const plh_dmabuf *b)
           .value = { .type = VAGenericValueTypePointer, .value.p = &d } },
     };
     plh_surface *s = calloc(1, sizeof *s);
-    if (!s) return NULL;
+    if (!s) { plh_enc_seterr(pe, "vaapi: out of memory"); return NULL; }
     VAStatus st = vaCreateSurfaces(e->dpy, rt, b->width, b->height, &s->id, 1, sa, 2);
     if (st != VA_STATUS_SUCCESS) {
         plh_enc_seterr(pe, "vaapi: import DMA-BUF (fourcc 0x%08x, mod 0x%llx): %s",
@@ -401,6 +454,7 @@ static plh_surface *va_import(plh_encoder *pe, const plh_dmabuf *b)
     }
     s->rgb = rgb;
     s->fourcc = b->drm_fourcc;
+    s->va_fourcc = vaf;
     s->w = b->width;
     s->h = b->height;
     return s;
@@ -418,7 +472,7 @@ static plh_surface *va_alloc_surface(plh_encoder *pe, uint32_t f)
     VASurfaceAttrib sa = { .type = VASurfaceAttribPixelFormat, .flags = VA_SURFACE_ATTRIB_SETTABLE,
                            .value = { .type = VAGenericValueTypeInteger, .value.i = (int)vaf } };
     plh_surface *s = calloc(1, sizeof *s);
-    if (!s) return NULL;
+    if (!s) { plh_enc_seterr(pe, "vaapi: out of memory"); return NULL; }
     VAStatus st = vaCreateSurfaces(e->dpy, rt, e->p.width, e->p.height, &s->id, 1, &sa, 1);
     if (st != VA_STATUS_SUCCESS) {
         plh_enc_seterr(pe, "vaapi: surface allocation: %s", vaErrorStr(st));
@@ -427,33 +481,77 @@ static plh_surface *va_alloc_surface(plh_encoder *pe, uint32_t f)
     }
     s->rgb = rgb;
     s->fourcc = f;
+    s->va_fourcc = vaf;
     s->w = e->p.width;
     s->h = e->p.height;
     return s;
+}
+
+static int find_image_format(VADisplay dpy, uint32_t vafourcc, VAImageFormat *out)
+{
+    int max = vaMaxNumImageFormats(dpy);
+    if (max <= 0) return -1;
+    VAImageFormat *fmts = calloc((size_t)max, sizeof *fmts);
+    if (!fmts) return -1;
+    int n = 0, found = 0;
+    if (vaQueryImageFormats(dpy, fmts, &n) == VA_STATUS_SUCCESS) {
+        for (int i = 0; i < n; i++) {
+            if (fmts[i].fourcc == vafourcc) { *out = fmts[i]; found = 1; break; }
+        }
+    }
+    free(fmts);
+    return found ? 0 : -1;
 }
 
 static int va_upload(plh_encoder *pe, plh_surface *s, const void *const pl[2],
                      const uint32_t st[2])
 {
     va_enc *e = E(pe);
+    uint32_t bpp = s->rgb ? 4 : 1;
+    uint32_t uv_w = (s->w + 1u) & ~1u;
+    uint32_t uv_h = (s->h + 1u) / 2u;
+    if (!pl[0] || st[0] < s->w * bpp || (!s->rgb && (!pl[1] || st[1] < uv_w))) {
+        plh_enc_seterr(pe, "vaapi: invalid upload plane or stride");
+        return -1;
+    }
+
     VAImage img;
     void *ptr = NULL;
-    VACHK(e, vaDeriveImage(e->dpy, s->id, &img));
+    int derived = 1;
+    VAStatus dst = vaDeriveImage(e->dpy, s->id, &img);
+    if (dst != VA_STATUS_SUCCESS) {
+        VAImageFormat fmt;
+        if (find_image_format(e->dpy, s->va_fourcc, &fmt)) {
+            plh_enc_seterr(pe, "vaapi: vaDeriveImage failed (%s) and no matching VAImageFormat",
+                           vaErrorStr(dst));
+            return -1;
+        }
+        VACHK(e, vaCreateImage(e->dpy, &fmt, (int)s->w, (int)s->h, &img));
+        derived = 0;
+    }
     if (vaMapBuffer(e->dpy, img.buf, &ptr) != VA_STATUS_SUCCESS) {
         vaDestroyImage(e->dpy, img.image_id);
         plh_enc_seterr(pe, "vaapi: vaMapBuffer(image) failed");
         return -1;
     }
-    uint32_t bpp = s->rgb ? 4 : 1;
     for (uint32_t y = 0; y < s->h; y++)
         memcpy((uint8_t *)ptr + img.offsets[0] + (size_t)y * img.pitches[0],
                (const uint8_t *)pl[0] + (size_t)y * st[0], (size_t)s->w * bpp);
-    if (!s->rgb)
-        for (uint32_t y = 0; y < s->h / 2; y++)
+    if (!s->rgb) {
+        uint32_t copy_uv = img.pitches[1] < uv_w ? img.pitches[1] : uv_w;
+        for (uint32_t y = 0; y < uv_h; y++)
             memcpy((uint8_t *)ptr + img.offsets[1] + (size_t)y * img.pitches[1],
-                   (const uint8_t *)pl[1] + (size_t)y * st[1], s->w);
+                   (const uint8_t *)pl[1] + (size_t)y * st[1], copy_uv);
+    }
     vaUnmapBuffer(e->dpy, img.buf);
+    VAStatus pst = VA_STATUS_SUCCESS;
+    if (!derived)
+        pst = vaPutImage(e->dpy, s->id, img.image_id, 0, 0, s->w, s->h, 0, 0, s->w, s->h);
     vaDestroyImage(e->dpy, img.image_id);
+    if (pst != VA_STATUS_SUCCESS) {
+        plh_enc_seterr(pe, "vaapi: vaPutImage failed: %s", vaErrorStr(pst));
+        return -1;
+    }
     return 0;
 fail:
     return -1;
@@ -500,6 +598,14 @@ static int add_packed(va_enc *e, buflist *bl, uint32_t type, const uint8_t *data
 static int add_seq_header(va_enc *e, buflist *bl)
 {
     uint8_t buf[512];
+    if (e->has_packed_picture) {
+        size_t n = plh_hdr_seq_only(&e->hdr, buf, sizeof buf);
+        if (!n) { plh_enc_seterr(&e->base, "sequence header too long"); return -1; }
+        if (add_packed(e, bl, VAEncPackedHeaderSequence, buf, (uint32_t)n * 8)) return -1;
+        n = plh_hdr_picture(&e->hdr, buf, sizeof buf);
+        if (!n) { plh_enc_seterr(&e->base, "picture header too long"); return -1; }
+        return add_packed(e, bl, VAEncPackedHeaderPicture, buf, (uint32_t)n * 8);
+    }
     size_t n = plh_hdr_sequence(&e->hdr, buf, sizeof buf);
     if (!n) { plh_enc_seterr(&e->base, "sequence header too long"); return -1; }
     return add_packed(e, bl, VAEncPackedHeaderSequence, buf, (uint32_t)n * 8);
@@ -523,15 +629,19 @@ static int add_rc_params(va_enc *e, buflist *bl)
         VAEncMiscParameterRateControl rc;
         memset(&rc, 0, sizeof rc);
         rc.bits_per_second = p->rc == PLH_RC_VBR ? p->peak_bitrate : p->bitrate;
-        rc.target_percentage = p->rc == PLH_RC_VBR
+        uint32_t tp = p->rc == PLH_RC_VBR
             ? (uint32_t)((uint64_t)p->bitrate * 100 / p->peak_bitrate) : 100;
+        if (tp < 1) tp = 1;
+        rc.target_percentage = tp;
         rc.window_size = 1000;
         rc.initial_qp = 0;
         rc.min_qp = p->min_qp;
         rc.max_qp = p->max_qp;
         if (add_misc(e, bl, VAEncMiscParameterTypeRateControl, &rc, sizeof rc)) return -1;
-        VAEncMiscParameterHRD hrd = { .initial_buffer_fullness = p->vbv_size * 3 / 4,
-                                      .buffer_size = p->vbv_size };
+        VAEncMiscParameterHRD hrd = {
+            .initial_buffer_fullness = (uint32_t)((uint64_t)p->vbv_size * 3 / 4),
+            .buffer_size = p->vbv_size,
+        };
         if (add_misc(e, bl, VAEncMiscParameterTypeHRD, &hrd, sizeof hrd)) return -1;
     }
     if (p->quality >= 0) {
@@ -547,14 +657,14 @@ static int add_rc_params(va_enc *e, buflist *bl)
     return 0;
 }
 
-static int build_h264(va_enc *e, buflist *bl, VASurfaceID src, int idr)
+static int build_h264(va_enc *e, buflist *bl, VASurfaceID src, int idr, uint32_t fsi)
 {
     (void)src;
     const plh_enc_params *p = &e->p;
     uint32_t mbw = e->aw / 16, mbh = e->ah / 16;
     VASurfaceID cur = e->recon[e->cur], ref = e->recon[e->cur ^ 1];
-    uint32_t frame_num = e->frames_since_idr & 0xffff;     /* log2_max_frame_num = 16 */
-    int32_t poc = (int32_t)(e->frames_since_idr * 2);   /* full POC; lsb in the header */
+    uint32_t frame_num = fsi & 0xffff;     /* log2_max_frame_num = 16 */
+    int32_t poc = (int32_t)(fsi * 2);      /* full POC; lsb in the header */
     double fps = (double)p->fps_num / p->fps_den;
 
     if (idr) {
@@ -593,8 +703,8 @@ static int build_h264(va_enc *e, buflist *bl, VASurfaceID src, int idr)
     }
     if (idr || e->params_dirty) {
         if (add_rc_params(e, bl)) return -1;
-        e->params_dirty = 0;
     }
+    if (idr) e->hdr.init_qp = p->rc == PLH_RC_CQP ? (int)p->qp_i : 26;
     if (idr && add_seq_header(e, bl)) return -1;
 
     VAEncPictureParameterBufferH264 pp;
@@ -621,7 +731,7 @@ static int build_h264(va_enc *e, buflist *bl, VASurfaceID src, int idr)
     pp.pic_parameter_set_id = 0;
     pp.seq_parameter_set_id = 0;
     pp.frame_num = (uint16_t)frame_num;
-    pp.pic_init_qp = (uint8_t)(p->rc == PLH_RC_CQP ? p->qp_i : 26);
+    pp.pic_init_qp = (uint8_t)e->hdr.init_qp;
     pp.num_ref_idx_l0_active_minus1 = 0;
     pp.pic_fields.bits.idr_pic_flag = idr;
     pp.pic_fields.bits.reference_pic_flag = 1;
@@ -648,17 +758,17 @@ static int build_h264(va_enc *e, buflist *bl, VASurfaceID src, int idr)
         sl.RefPicList1[i].flags = VA_PICTURE_H264_INVALID;
     }
     if (!idr) sl.RefPicList0[0] = refpic;
-    sl.slice_qp_delta = (int8_t)(p->rc == PLH_RC_CQP ? (int)(idr ? p->qp_i : p->qp_p) - (int)p->qp_i : 0);
+    sl.slice_qp_delta = (int8_t)(p->rc == PLH_RC_CQP ? (int)(idr ? p->qp_i : p->qp_p) - e->hdr.init_qp : 0);
     if (add_slice_header(e, bl, idr, frame_num, poc, sl.slice_qp_delta)) return -1;
     if (add_buf(e, bl, VAEncSliceParameterBufferType, sizeof sl, &sl)) return -1;
     return 0;
 }
 
-static int build_hevc(va_enc *e, buflist *bl, int idr)
+static int build_hevc(va_enc *e, buflist *bl, int idr, uint32_t fsi)
 {
     const plh_enc_params *p = &e->p;
     VASurfaceID cur = e->recon[e->cur], ref = e->recon[e->cur ^ 1];
-    int32_t poc = (int32_t)e->frames_since_idr;   /* full POC; lsb in the header */
+    int32_t poc = (int32_t)fsi;   /* full POC; lsb in the header */
     double fps = (double)p->fps_num / p->fps_den;
     uint32_t log2_ctb = e->hevc_bs.value ? 3 + e->hevc_bs.bits.log2_max_coding_tree_block_size_minus3 : 5;
     uint32_t ctb = 1u << log2_ctb;
@@ -711,8 +821,8 @@ static int build_hevc(va_enc *e, buflist *bl, int idr)
     }
     if (idr || e->params_dirty) {
         if (add_rc_params(e, bl)) return -1;
-        e->params_dirty = 0;
     }
+    if (idr) e->hdr.init_qp = p->rc == PLH_RC_CQP ? (int)p->qp_i : 26;
     if (idr && add_seq_header(e, bl)) return -1;
 
     VAEncPictureParameterBufferHEVC pp;
@@ -724,12 +834,13 @@ static int build_hevc(va_enc *e, buflist *bl, int idr)
         pp.reference_frames[i].picture_id = VA_INVALID_SURFACE;
         pp.reference_frames[i].flags = VA_PICTURE_HEVC_INVALID;
     }
-    VAPictureHEVC refpic = { .picture_id = ref, .pic_order_cnt = poc - 1, .flags = 0 };
+    VAPictureHEVC refpic = { .picture_id = ref, .pic_order_cnt = poc - 1,
+                             .flags = VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE };
     if (!idr) pp.reference_frames[0] = refpic;
     pp.coded_buf = e->coded;
     pp.collocated_ref_pic_index = 0xff;
     pp.last_picture = 0;
-    pp.pic_init_qp = (uint8_t)(p->rc == PLH_RC_CQP ? p->qp_i : 26);
+    pp.pic_init_qp = (uint8_t)e->hdr.init_qp;
     pp.diff_cu_qp_delta_depth = 0;
     pp.num_ref_idx_l0_default_active_minus1 = 0;
     pp.slice_pic_parameter_set_id = 0;
@@ -756,7 +867,7 @@ static int build_hevc(va_enc *e, buflist *bl, int idr)
     }
     if (!idr) sl.ref_pic_list0[0] = refpic;
     sl.max_num_merge_cand = 5;
-    sl.slice_qp_delta = (int8_t)(p->rc == PLH_RC_CQP ? (int)(idr ? p->qp_i : p->qp_p) - (int)p->qp_i : 0);
+    sl.slice_qp_delta = (int8_t)(p->rc == PLH_RC_CQP ? (int)(idr ? p->qp_i : p->qp_p) - e->hdr.init_qp : 0);
     sl.slice_fields.bits.last_slice_of_pic_flag = 1;
     sl.slice_fields.bits.slice_sao_luma_flag = sao;
     sl.slice_fields.bits.slice_sao_chroma_flag = sao;
@@ -785,13 +896,17 @@ static int run_vpp(va_enc *e, plh_surface *in)
     pl.input_color_properties.color_range = VA_SOURCE_RANGE_FULL;
     pl.output_color_properties.color_range = e->p.full_range ? VA_SOURCE_RANGE_FULL : VA_SOURCE_RANGE_REDUCED;
     VABufferID b = VA_INVALID_ID;
+    int began = 0;
     VACHK(e, vaCreateBuffer(e->dpy, e->vpp_ctx, VAProcPipelineParameterBufferType, sizeof pl, 1, &pl, &b));
     VACHK(e, vaBeginPicture(e->dpy, e->vpp_ctx, e->nv12));
+    began = 1;
     VACHK(e, vaRenderPicture(e->dpy, e->vpp_ctx, &b, 1));
+    began = 0;
     VACHK(e, vaEndPicture(e->dpy, e->vpp_ctx));
     vaDestroyBuffer(e->dpy, b);
     return 0;
 fail:
+    if (began) vaEndPicture(e->dpy, e->vpp_ctx);
     if (b != VA_INVALID_ID) vaDestroyBuffer(e->dpy, b);
     return -1;
 }
@@ -806,15 +921,19 @@ static int va_encode(plh_encoder *pe, plh_surface *in, uint64_t pts, unsigned fl
     uint64_t t0 = plh_enc_now_ns();
     int idr = e->frame_index == 0 || (flags & PLH_ENC_FORCE_IDR) ||
               (e->p.idr_period && e->frames_since_idr >= e->p.idr_period);
-    if (idr) e->frames_since_idr = 0;
+    uint32_t fsi = idr ? 0 : e->frames_since_idr;
 
     VASurfaceID src = in->id;
     if (in->rgb) {
         if (run_vpp(e, in)) return -1;
         src = e->nv12;
+    } else if (in->w != e->p.width || in->h != e->p.height) {
+        plh_enc_seterr(pe, "vaapi: NV12 input %ux%u does not match encoder %ux%u",
+                       in->w, in->h, e->p.width, e->p.height);
+        return -1;
     }
 
-    int r = e->p.codec == PLH_CODEC_H264 ? build_h264(e, &bl, src, idr) : build_hevc(e, &bl, idr);
+    int r = e->p.codec == PLH_CODEC_H264 ? build_h264(e, &bl, src, idr, fsi) : build_hevc(e, &bl, idr, fsi);
     if (r) goto fail;
 
     VACHK(e, vaBeginPicture(e->dpy, e->ctx, src));
@@ -826,10 +945,20 @@ static int va_encode(plh_encoder *pe, plh_surface *in, uint64_t pts, unsigned fl
     VACHK(e, vaMapBuffer(e->dpy, e->coded, &seg_ptr));
 
     size_t total = 0;
-    for (VACodedBufferSegment *s = seg_ptr; s; s = s->next) total += s->size;
+    for (VACodedBufferSegment *s = seg_ptr; s; s = s->next) {
+        if (s->status & (VA_CODED_BUF_STATUS_SLICE_OVERFLOW_MASK | VA_CODED_BUF_STATUS_BAD_BITSTREAM)) {
+            uint32_t st = s->status;
+            vaUnmapBuffer(e->dpy, e->coded);
+            plh_enc_seterr(pe, "vaapi: coded buffer error (status 0x%x%s%s)", st,
+                           (st & VA_CODED_BUF_STATUS_SLICE_OVERFLOW_MASK) ? " slice_overflow" : "",
+                           (st & VA_CODED_BUF_STATUS_BAD_BITSTREAM) ? " bad_bitstream" : "");
+            goto fail;
+        }
+        total += s->size;
+    }
     if (total > e->out_cap) {
         uint8_t *n = realloc(e->out, total);
-        if (!n) { vaUnmapBuffer(e->dpy, e->coded); plh_enc_seterr(pe, "oom"); goto fail; }
+        if (!n) { vaUnmapBuffer(e->dpy, e->coded); plh_enc_seterr(pe, "out of memory"); goto fail; }
         e->out = n;
         e->out_cap = total;
     }
@@ -851,12 +980,13 @@ static int va_encode(plh_encoder *pe, plh_surface *in, uint64_t pts, unsigned fl
 
     if (idr) e->idr_count++;
     e->frame_index++;
-    e->frames_since_idr++;
+    e->frames_since_idr = fsi + 1;
+    e->params_dirty = 0;
     e->cur ^= 1;
     return 0;
 
 fail:
-    (void)began;
+    if (began) vaEndPicture(e->dpy, e->ctx);
     for (int i = 0; i < bl.n; i++) vaDestroyBuffer(e->dpy, bl.ids[i]);
     return -1;
 }
@@ -864,12 +994,79 @@ fail:
 static int va_set_bitrate(plh_encoder *pe, uint32_t br, uint32_t peak)
 {
     va_enc *e = E(pe);
-    if (!br) return -1;
+    if (e->p.rc == PLH_RC_CQP) {
+        plh_enc_seterr(pe, "vaapi: cannot set bitrate in CQP mode");
+        return -1;
+    }
+    if (!br) {
+        plh_enc_seterr(pe, "vaapi: bitrate must be non-zero");
+        return -1;
+    }
     e->p.bitrate = br;
     e->p.peak_bitrate = peak >= br ? peak : br;
-    e->p.vbv_size = (uint32_t)((uint64_t)br * e->p.fps_den * 4 / e->p.fps_num);
+    uint64_t vbv = (uint64_t)br * e->p.fps_den * 4 / e->p.fps_num;
+    if (vbv < 1) vbv = 1;
+    if (vbv > UINT32_MAX) vbv = UINT32_MAX;
+    e->p.vbv_size = (uint32_t)vbv;
     e->params_dirty = 1;
     return 0;
+}
+
+static int va_set_fps(plh_encoder *pe, uint32_t fps_num, uint32_t fps_den)
+{
+    va_enc *e = E(pe);
+    if (fps_num < 1 || fps_num > 65535 || fps_den < 1 || fps_den > 65535) {
+        plh_enc_seterr(pe, "vaapi: invalid frame rate (%u/%u)", fps_num, fps_den);
+        return -1;
+    }
+    e->p.fps_num = fps_num;
+    e->p.fps_den = fps_den;
+    e->hdr.fps_num = fps_num;
+    e->hdr.fps_den = fps_den;
+    double fps = (double)fps_num / fps_den;
+    e->hdr.level_idc = e->p.codec == PLH_CODEC_H264
+        ? h264_level(e->aw, e->ah, fps)
+        : hevc_level(e->hdr.coded_w, e->hdr.coded_h, fps);
+    if (e->p.rc != PLH_RC_CQP && e->vbv_auto) {
+        uint64_t vbv = (uint64_t)e->p.bitrate * fps_den * 4 / fps_num;
+        if (vbv < 1) vbv = 1;
+        if (vbv > UINT32_MAX) vbv = UINT32_MAX;
+        e->p.vbv_size = (uint32_t)vbv;
+    }
+    e->params_dirty = 1;
+    return 0;
+}
+
+static int va_set_qp(plh_encoder *pe, uint32_t qp_i, uint32_t qp_p)
+{
+    va_enc *e = E(pe);
+    if (qp_i > 51 || qp_p > 51) {
+        plh_enc_seterr(pe, "vaapi: invalid QP (%u/%u)", qp_i, qp_p);
+        return -1;
+    }
+    if (qp_i) e->p.qp_i = qp_i;
+    if (qp_p) e->p.qp_p = qp_p;
+    e->params_dirty = 1;
+    return 0;
+}
+
+static int va_get_extradata(plh_encoder *pe, uint8_t *buf, size_t cap)
+{
+    va_enc *e = E(pe);
+    uint8_t tmp[512];
+    size_t n = plh_hdr_sequence(&e->hdr, tmp, sizeof tmp);
+    if (!n) {
+        plh_enc_seterr(pe, "vaapi: failed to generate extradata");
+        return -1;
+    }
+    if (buf) {
+        if (n > cap) {
+            plh_enc_seterr(pe, "vaapi: extradata buffer too small (%zu < %zu)", cap, n);
+            return -1;
+        }
+        memcpy(buf, tmp, n);
+    }
+    return (int)n;
 }
 
 const struct plh_enc_backend plh_enc_backend_vaapi = {
@@ -883,4 +1080,7 @@ const struct plh_enc_backend plh_enc_backend_vaapi = {
     .release_surface = va_release,
     .encode = va_encode,
     .set_bitrate = va_set_bitrate,
+    .set_fps = va_set_fps,
+    .set_qp = va_set_qp,
+    .get_extradata = va_get_extradata,
 };

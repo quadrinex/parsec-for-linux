@@ -68,7 +68,13 @@ static int run(AMFComponent *enc, int TW, int TH, FILE *out, int N)
         for (;;) {
             AMFData *o = nullptr; r = enc->QueryOutput(&o);
             if (r != AMF_OK || !o) break;
-            AMFBuffer *b = nullptr; o->QueryInterface(AMFBuffer::IID(), (void **)&b);
+            AMFBuffer *b = nullptr;
+            if (o->QueryInterface(AMFBuffer::IID(), (void **)&b) != AMF_OK || !b) {
+                puts("QueryInterface(AMFBuffer) failed");
+                o->Release();
+                tex->Release();
+                return -1;
+            }
             fwrite(b->GetNative(), 1, b->GetSize(), out); got++;
             b->Release(); o->Release();
         }
@@ -105,7 +111,9 @@ int main(int argc, char **argv)
         } else r = enc->ReInit(W, H);
         if (r != AMF_OK) { printf("SIZE %dx%d init -> %d\n", W, H, (int)r); bad++; if (enc) { enc->Release(); enc = nullptr; } continue; }
         char fn[512]; snprintf(fn, sizeof fn, "%s-%d.bin", prefix, i - 5);
-        FILE *out = fopen(fn, "wb"); int got = run(enc, TW, TH, out, 12); fclose(out);
+        FILE *out = fopen(fn, "wb");
+        if (!out) { printf("SIZE %dx%d fopen %s failed\n", W, H, fn); bad++; continue; }
+        int got = run(enc, TW, TH, out, 12); fclose(out);
         printf("SIZE %dx%d tex %dx%d frames=%d\n", W, H, TW, TH, got);
         if (got != 12) bad++;
     }

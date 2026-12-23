@@ -5,37 +5,43 @@
 
 typedef struct { uint8_t b[512]; size_t bits; int ovf; } bw;
 
-static void put(bw *w, uint32_t v, int n)
+static void put(bw *w, uint64_t v, int n)
 {
     for (int i = n - 1; i >= 0; i--) {
         if (w->bits >= sizeof w->b * 8) { w->ovf = 1; return; }
         size_t byte = w->bits >> 3;
         if ((w->bits & 7) == 0) w->b[byte] = 0;
-        if ((v >> i) & 1) w->b[byte] |= (uint8_t)(0x80 >> (w->bits & 7));
+        if ((v >> i) & 1u) w->b[byte] |= (uint8_t)(0x80 >> (w->bits & 7));
         w->bits++;
     }
 }
-static void u1(bw *w, int v) { put(w, v ? 1 : 0, 1); }
-static void ue(bw *w, uint32_t v)
+static void u1(bw *w, int v) { put(w, v ? 1u : 0u, 1); }
+static void ue64(bw *w, uint64_t v)
 {
-    uint64_t x = (uint64_t)v + 1;
+    uint64_t x = v + 1;
     int len = 0;
     while ((x >> len) > 1) len++;
     put(w, 0, len);
-    put(w, (uint32_t)x, len + 1);
+    put(w, x, len + 1);
 }
-static void se(bw *w, int v) { ue(w, v > 0 ? (uint32_t)(2 * v - 1) : (uint32_t)(-2 * v)); }
+static void ue(bw *w, uint32_t v) { ue64(w, v); }
+static void se(bw *w, int v)
+{
+    int64_t sv = v;
+    ue64(w, sv > 0 ? (uint64_t)(2 * sv - 1) : (uint64_t)(-2 * sv));
+}
 static void trailing(bw *w) { u1(w, 1); while (w->bits & 7) u1(w, 0); }
 
 /* Copy with start code + emulation prevention. Returns bytes written. */
 static size_t emit(const bw *w, uint8_t *out, size_t cap, uint32_t *bits)
 {
+    size_t full_bytes = w->bits / 8;
     size_t nbytes = (w->bits + 7) / 8, o = 0;
     int zeros = 0;
     if (w->ovf || cap < 4) return 0;
     out[o++] = 0; out[o++] = 0; out[o++] = 0; out[o++] = 1;
     for (size_t i = 0; i < nbytes; i++) {
-        if (zeros >= 2 && w->b[i] <= 3) {
+        if (i < full_bytes && zeros >= 2 && w->b[i] <= 3) {
             if (o >= cap) return 0;
             out[o++] = 3;
             zeros = 0;
@@ -201,26 +207,41 @@ static void hevc_pps(const plh_hdr_cfg *c, bw *w)
     trailing(w);
 }
 
-size_t plh_hdr_sequence(const plh_hdr_cfg *c, uint8_t *buf, size_t cap)
+size_t plh_hdr_seq_only(const plh_hdr_cfg *c, uint8_t *buf, size_t cap)
 {
     size_t o = 0, n;
     bw w;
     if (c->codec == PLH_CODEC_H264) {
-        void (*f[2])(const plh_hdr_cfg *, bw *) = { h264_sps, h264_pps };
-        for (int i = 0; i < 2; i++) {
-            memset(&w, 0, sizeof w); f[i](c, &w);
-            if (!(n = emit(&w, buf + o, cap - o, NULL))) return 0;
-            o += n;
-        }
+        memset(&w, 0, sizeof w); h264_sps(c, &w);
+        if (!(n = emit(&w, buf, cap, NULL))) return 0;
+        o += n;
     } else {
-        void (*f[3])(const plh_hdr_cfg *, bw *) = { hevc_vps, hevc_sps, hevc_pps };
-        for (int i = 0; i < 3; i++) {
+        void (*f[2])(const plh_hdr_cfg *, bw *) = { hevc_vps, hevc_sps };
+        for (int i = 0; i < 2; i++) {
             memset(&w, 0, sizeof w); f[i](c, &w);
             if (!(n = emit(&w, buf + o, cap - o, NULL))) return 0;
             o += n;
         }
     }
     return o;
+}
+
+size_t plh_hdr_picture(const plh_hdr_cfg *c, uint8_t *buf, size_t cap)
+{
+    bw w;
+    memset(&w, 0, sizeof w);
+    if (c->codec == PLH_CODEC_H264) h264_pps(c, &w);
+    else hevc_pps(c, &w);
+    return emit(&w, buf, cap, NULL);
+}
+
+size_t plh_hdr_sequence(const plh_hdr_cfg *c, uint8_t *buf, size_t cap)
+{
+    size_t s = plh_hdr_seq_only(c, buf, cap);
+    if (!s) return 0;
+    size_t p = plh_hdr_picture(c, buf + s, cap - s);
+    if (!p) return 0;
+    return s + p;
 }
 
 size_t plh_hdr_slice(const plh_hdr_cfg *c, int idr, uint32_t frame_num, int32_t poc,

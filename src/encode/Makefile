@@ -52,7 +52,7 @@ $(OUT)/amf/client.o: ../bridge/client/plh_client.c $(PROTO_H)
 	$(MINGW) -std=c11 -O2 -Wall -c $< -o $@
 
 $(OUT)/amf/amfrt64.dll: amf/amfrt.cpp $(OUT)/amf/client.o $(PROTO_H)
-	$(MINGWXX) $(AMFFLAGS) -shared -static -I. $< $(OUT)/amf/client.o -o $@ -lws2_32
+	$(MINGWXX) $(AMFFLAGS) -shared -static -I. $< $(OUT)/amf/client.o -o $@ -lws2_32 -lole32
 
 $(OUT)/amf/amf-simple.exe: tests/amf-simple.cpp
 	@mkdir -p $(dir $@)

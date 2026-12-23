@@ -19,6 +19,9 @@ struct plh_enc_backend {
     int  (*encode)(plh_encoder *e, plh_surface *in, uint64_t pts,
                    unsigned flags, plh_packet *out);
     int  (*set_bitrate)(plh_encoder *e, uint32_t bitrate, uint32_t peak);
+    int  (*set_fps)(plh_encoder *e, uint32_t fps_num, uint32_t fps_den);
+    int  (*set_qp)(plh_encoder *e, uint32_t qp_i, uint32_t qp_p);
+    int  (*get_extradata)(plh_encoder *e, uint8_t *buf, size_t cap);
 };
 
 struct plh_encoder {

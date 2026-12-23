@@ -35,6 +35,12 @@ typedef struct plh_hdr_cfg {
  * bytes (0 if cap is insufficient). */
 size_t plh_hdr_sequence(const plh_hdr_cfg *c, uint8_t *buf, size_t cap);
 
+/* Sequence parameters only (SPS for H.264; VPS+SPS for HEVC), without PPS. */
+size_t plh_hdr_seq_only(const plh_hdr_cfg *c, uint8_t *buf, size_t cap);
+
+/* Picture parameters only (PPS for H.264 or HEVC). */
+size_t plh_hdr_picture(const plh_hdr_cfg *c, uint8_t *buf, size_t cap);
+
 /* Slice header (NAL header included). *bits = exact length in bits
  * (H.264: not aligned; HEVC: aligned by byte_alignment()).
  * poc: full POC (H.264: 2*n; HEVC: n); frame_num: H.264 only. */
