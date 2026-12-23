@@ -21,6 +21,69 @@
 
 static int verbose;
 
+struct relay_ctx {
+    HANDLE dev;
+    CRITICAL_SECTION dev_lock;
+    volatile LONG bridge_dead;
+};
+
+static void on_bridge_event(void *user, const struct plh_msg_hdr *h, const void *payload)
+{
+    struct relay_ctx *ctx = (struct relay_ctx *)user;
+    if (h->type == PLH_MSG_BYE) {
+        InterlockedExchange(&ctx->bridge_dead, 1);
+        return;
+    }
+    if (h->type == PLH_MSG_INPUT_GAMEPAD_FF && payload && h->size >= sizeof(struct plh_input_gamepad_ff)) {
+        const struct plh_input_gamepad_ff *ff = (const struct plh_input_gamepad_ff *)payload;
+        if (ff->index >= PLH_PAD_SLOTS) return;
+        struct plh_pad_ff_req req;
+        req.index = ff->index;
+        req.large_motor = ff->large_motor;
+        req.small_motor = ff->small_motor;
+        req.led = ff->led;
+        req.reserved = 0;
+        DWORD ret = 0;
+        EnterCriticalSection(&ctx->dev_lock);
+        BOOL ok = DeviceIoControl(ctx->dev, IOCTL_PLH_PAD_SET_FF, &req, sizeof req, NULL, 0, &ret, NULL);
+        LeaveCriticalSection(&ctx->dev_lock);
+        if (verbose) {
+            printf("ff slot %u large=%u small=%u led=%u (%s)\n",
+                   req.index, req.large_motor, req.small_motor, req.led, ok ? "ok" : "err");
+            fflush(stdout);
+        }
+    }
+}
+
+static int connect_bridge(struct relay_ctx *ctx, struct plh_conn **out_conn)
+{
+    struct plh_conn *c = NULL;
+    struct plh_hello_reply hr;
+    int st = plh_conn_open(&c, PLH_CLIENT_INPUT, "plh-pad-relay", &hr);
+    if (st != PLH_OK) return st;
+    if (!(hr.services & (1u << PLH_SVC_INPUT))) {
+        plh_conn_close(c);
+        return PLH_E_NOENT;
+    }
+    InterlockedExchange(&ctx->bridge_dead, 0);
+    plh_conn_set_event_cb(c, on_bridge_event, ctx);
+    st = plh_conn_start_reader(c);
+    if (st != PLH_OK) {
+        plh_conn_close(c);
+        return st;
+    }
+    *out_conn = c;
+    return PLH_OK;
+}
+
+static void disconnect_bridge(struct plh_conn **pconn)
+{
+    if (*pconn) {
+        plh_conn_close(*pconn);
+        *pconn = NULL;
+    }
+}
+
 static int put_sz(HKEY k, const WCHAR *name, const WCHAR *v)
 { return RegSetValueExW(k, name, 0, REG_SZ, (const BYTE *)v, (DWORD)((wcslen(v) + 1) * sizeof(WCHAR))) == 0; }
 static int put_dw(HKEY k, const WCHAR *name, DWORD v)
@@ -151,17 +214,26 @@ int main(int argc, char **argv)
     printf("READY\n"); fflush(stdout);
     if (setup_only) { CloseHandle(dev); return 0; }
 
+    struct relay_ctx ctx;
+    memset(&ctx, 0, sizeof ctx);
+    ctx.dev = dev;
+    InitializeCriticalSection(&ctx.dev_lock);
+
     struct plh_conn *conn = NULL;
-    struct plh_hello_reply hr;
     int st = PLH_E_IO;
     for (int t = 0; t < 100 && st != PLH_OK; t++) {
-        st = plh_conn_open(&conn, PLH_CLIENT_INPUT, "plh-pad-relay", &hr);
+        st = connect_bridge(&ctx, &conn);
+        if (st == PLH_E_NOENT) {
+            fprintf(stderr, "plh-pad-relay: input service missing from the bridge\n");
+            DeleteCriticalSection(&ctx.dev_lock);
+            CloseHandle(dev);
+            return 1;
+        }
         if (st != PLH_OK) Sleep(200);
     }
-    if (st != PLH_OK) { fprintf(stderr, "plh-pad-relay: bridge unavailable (%d)\n", st); CloseHandle(dev); return 1; }
-    if (!(hr.services & (1u << PLH_SVC_INPUT))) {
-        fprintf(stderr, "plh-pad-relay: input service missing from the bridge\n");
-        plh_conn_close(conn);
+    if (st != PLH_OK) {
+        fprintf(stderr, "plh-pad-relay: bridge unavailable (%d)\n", st);
+        DeleteCriticalSection(&ctx.dev_lock);
         CloseHandle(dev);
         return 1;
     }
@@ -169,10 +241,38 @@ int main(int argc, char **argv)
     struct plh_input_gamepad state[PLH_PAD_SLOTS];
     memset(state, 0, sizeof state);
     DWORD end = secs > 0 ? GetTickCount() + (DWORD)secs * 1000 : 0;
+    DWORD next_reconn = 0;
     for (;;) {
+        if (conn && InterlockedCompareExchange(&ctx.bridge_dead, 0, 0)) {
+            fprintf(stderr, "plh-pad-relay: bridge connection lost, reconnecting\n");
+            disconnect_bridge(&conn);
+            next_reconn = GetTickCount() + 500;
+        }
+        if (!conn) {
+            DWORD now = GetTickCount();
+            if ((LONG)(now - next_reconn) >= 0) {
+                if (connect_bridge(&ctx, &conn) == PLH_OK) {
+                    fprintf(stderr, "plh-pad-relay: reconnected to bridge\n");
+                    for (uint32_t s = 0; s < PLH_PAD_SLOTS; s++) {
+                        if (state[s].connected &&
+                            plh_conn_send(conn, PLH_MSG_INPUT_GAMEPAD, &state[s], sizeof state[s]) != PLH_OK) {
+                            disconnect_bridge(&conn);
+                            next_reconn = GetTickCount() + 500;
+                            break;
+                        }
+                    }
+                } else {
+                    next_reconn = now + 500;
+                }
+            }
+        }
+
         struct plh_pad_evt ev[32];
         DWORD n = 0;
-        if (!DeviceIoControl(dev, IOCTL_PLH_PAD_GET_EVENTS, NULL, 0, ev, sizeof ev, &n, NULL)) { fprintf(stderr, "GET_EVENTS: %lu\n", GetLastError()); break; }
+        EnterCriticalSection(&ctx.dev_lock);
+        BOOL ok = DeviceIoControl(dev, IOCTL_PLH_PAD_GET_EVENTS, NULL, 0, ev, sizeof ev, &n, NULL);
+        LeaveCriticalSection(&ctx.dev_lock);
+        if (!ok) { fprintf(stderr, "GET_EVENTS: %lu\n", GetLastError()); break; }
         n /= sizeof ev[0];
         for (DWORD i = 0; i < n; i++) {
             if (ev[i].slot >= PLH_PAD_SLOTS) {
@@ -188,13 +288,17 @@ int main(int argc, char **argv)
                 g->lx = ev[i].lx; g->ly = ev[i].ly; g->rx = ev[i].rx; g->ry = ev[i].ry;
             }
             if (verbose) { printf("slot %u type %u connected %u buttons %04x\n", g->index, ev[i].type, g->connected, g->buttons); fflush(stdout); }
-            if (plh_conn_send(conn, PLH_MSG_INPUT_GAMEPAD, g, sizeof *g) != PLH_OK) { fprintf(stderr, "bridge gone\n"); goto out; }
+            if (conn && plh_conn_send(conn, PLH_MSG_INPUT_GAMEPAD, g, sizeof *g) != PLH_OK) {
+                fprintf(stderr, "plh-pad-relay: bridge send failed, reconnecting\n");
+                disconnect_bridge(&conn);
+                next_reconn = GetTickCount() + 500;
+            }
         }
         if (end && (LONG)(GetTickCount() - end) >= 0) break;
         if (!n) Sleep(4);
     }
-out:
-    plh_conn_close(conn);   /* the bridge releases this client's virtual pads */
+    disconnect_bridge(&conn);   /* joins reader thread cleanly; the bridge releases this client's virtual pads */
+    DeleteCriticalSection(&ctx.dev_lock);
     CloseHandle(dev);
     return 0;
 }

@@ -13,10 +13,22 @@
 #include <unistd.h>
 #include "plh_input.h"
 
+#define PLH_PAD_MAX_FF 16
+
+struct pad_ff_slot {
+    int in_use;
+    int playing;
+    uint16_t strong_magnitude;
+    uint16_t weak_magnitude;
+};
+
 struct plh_pad {
     int fd;
     int btn[11], hx, hy, axis[6];
     int init;
+    struct pad_ff_slot ff[PLH_PAD_MAX_FF];
+    uint8_t cur_large;
+    uint8_t cur_small;
 };
 
 /* XINPUT_GAMEPAD_* bit -> evdev button, in the order of struct plh_pad.btn */
@@ -45,7 +57,7 @@ static int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v
 
 plh_pad *plh_pad_create(int index, char *err, size_t errlen)
 {
-    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    int fd = open("/dev/uinput", O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) { snprintf(err, errlen, "open /dev/uinput: %s", strerror(errno)); return NULL; }
 #define IO(req, arg) do { if (ioctl(fd, req, arg) < 0) { snprintf(err, errlen, #req ": %s", strerror(errno)); close(fd); return NULL; } } while (0)
     IO(UI_SET_EVBIT, EV_KEY);
@@ -67,9 +79,12 @@ plh_pad *plh_pad_create(int index, char *err, size_t errlen)
         a.code = (unsigned short)(i ? ABS_HAT0Y : ABS_HAT0X); a.absinfo.minimum = -1; a.absinfo.maximum = 1;
         IO(UI_ABS_SETUP, &a);
     }
+    IO(UI_SET_EVBIT, EV_FF);
+    IO(UI_SET_FFBIT, FF_RUMBLE);
     struct uinput_setup us;
     memset(&us, 0, sizeof us);
     us.id.bustype = BUS_USB; us.id.vendor = 0x045e; us.id.product = 0x028e; us.id.version = 0x0110;
+    us.ff_effects_max = PLH_PAD_MAX_FF;
     snprintf(us.name, sizeof us.name, "Microsoft X-Box 360 pad (PLH %d)", index);
     IO(UI_DEV_SETUP, &us);
     IO(UI_DEV_CREATE, 0);
@@ -78,6 +93,96 @@ plh_pad *plh_pad_create(int index, char *err, size_t errlen)
     if (!p) { ioctl(fd, UI_DEV_DESTROY); close(fd); snprintf(err, errlen, "calloc"); return NULL; }
     p->fd = fd;
     return p;
+}
+
+int plh_pad_fd(const plh_pad *p)
+{
+    return p ? p->fd : -1;
+}
+
+static void pad_compute_rumble(const plh_pad *p, uint8_t *large, uint8_t *small)
+{
+    uint16_t max_strong = 0, max_weak = 0;
+    for (int i = 0; i < PLH_PAD_MAX_FF; i++) {
+        if (p->ff[i].in_use && p->ff[i].playing) {
+            if (p->ff[i].strong_magnitude > max_strong) max_strong = p->ff[i].strong_magnitude;
+            if (p->ff[i].weak_magnitude > max_weak) max_weak = p->ff[i].weak_magnitude;
+        }
+    }
+    *large = (uint8_t)(max_strong >> 8);
+    *small = (uint8_t)(max_weak >> 8);
+}
+
+int plh_pad_handle_ff(plh_pad *p, uint8_t *large_out, uint8_t *small_out)
+{
+    if (!p || p->fd < 0) return -EINVAL;
+    for (;;) {
+        struct input_event ev;
+        ssize_t n;
+        do {
+            n = read(p->fd, &ev, sizeof ev);
+        } while (n < 0 && errno == EINTR);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+            return -errno;
+        }
+        if (n == 0) return -EPIPE;
+        if (n != (ssize_t)sizeof ev) return -EIO;
+
+        if (ev.type == EV_UINPUT) {
+            if (ev.code == UI_FF_UPLOAD) {
+                struct uinput_ff_upload up;
+                memset(&up, 0, sizeof up);
+                up.request_id = (uint32_t)ev.value;
+                if (ioctl(p->fd, UI_BEGIN_FF_UPLOAD, &up) < 0)
+                    return -errno;
+                up.retval = 0;
+                if (up.effect.id >= 0 && up.effect.id < PLH_PAD_MAX_FF) {
+                    if (up.effect.type == FF_RUMBLE) {
+                        struct pad_ff_slot *sl = &p->ff[up.effect.id];
+                        sl->in_use = 1;
+                        sl->strong_magnitude = up.effect.u.rumble.strong_magnitude;
+                        sl->weak_magnitude = up.effect.u.rumble.weak_magnitude;
+                    } else {
+                        up.retval = -EINVAL;
+                    }
+                } else {
+                    up.retval = -ENOSPC;
+                }
+                if (ioctl(p->fd, UI_END_FF_UPLOAD, &up) < 0)
+                    return -errno;
+            } else if (ev.code == UI_FF_ERASE) {
+                struct uinput_ff_erase er;
+                memset(&er, 0, sizeof er);
+                er.request_id = (uint32_t)ev.value;
+                if (ioctl(p->fd, UI_BEGIN_FF_ERASE, &er) < 0)
+                    return -errno;
+                er.retval = 0;
+                if (er.effect_id < PLH_PAD_MAX_FF) {
+                    p->ff[er.effect_id].in_use = 0;
+                    p->ff[er.effect_id].playing = 0;
+                    p->ff[er.effect_id].strong_magnitude = 0;
+                    p->ff[er.effect_id].weak_magnitude = 0;
+                }
+                if (ioctl(p->fd, UI_END_FF_ERASE, &er) < 0)
+                    return -errno;
+            }
+        } else if (ev.type == EV_FF) {
+            if (ev.code < PLH_PAD_MAX_FF && p->ff[ev.code].in_use) {
+                p->ff[ev.code].playing = (ev.value > 0) ? 1 : 0;
+            }
+        }
+
+        uint8_t nl = 0, ns = 0;
+        pad_compute_rumble(p, &nl, &ns);
+        if (nl != p->cur_large || ns != p->cur_small) {
+            p->cur_large = nl;
+            p->cur_small = ns;
+            if (large_out) *large_out = nl;
+            if (small_out) *small_out = ns;
+            return 1;
+        }
+    }
 }
 
 int plh_pad_update(plh_pad *p, unsigned buttons, int lt, int rt, int lx, int ly, int rx, int ry)

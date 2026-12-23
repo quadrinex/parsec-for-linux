@@ -28,7 +28,25 @@
 #define EVQ 128
 #define MAXPEND 8
 
-struct target { int used; ULONG serial; PFILE_OBJECT owner; };
+struct xusb_notify_pkt {
+    ULONG Size;
+    ULONG SerialNo;
+    UCHAR LargeMotor;
+    UCHAR SmallMotor;
+    UCHAR LedNumber;
+    UCHAR Pad;
+};
+_Static_assert(sizeof(struct xusb_notify_pkt) == 12, "xusb_notify_pkt");
+
+struct target {
+    int used;
+    ULONG serial;
+    PFILE_OBJECT owner;
+    UCHAR large_motor;
+    UCHAR small_motor;
+    UCHAR led;
+    int ff_dirty;
+};
 struct pend_irp { IRP *irp; ULONG serial; };
 
 static DEVICE_OBJECT *g_dev;
@@ -92,6 +110,10 @@ static void unplug_slot(int i, IRP **canc, int *nc)   /* caller holds g_lock */
     g_t[i].used = 0;
     g_t[i].serial = 0;
     g_t[i].owner = NULL;
+    g_t[i].large_motor = 0;
+    g_t[i].small_motor = 0;
+    g_t[i].led = 0;
+    g_t[i].ff_dirty = 0;
     push(&e);
     collect_pend_serial(serial, canc, nc);
 }
@@ -148,6 +170,7 @@ static NTSTATUS bus_ioctl(IRP *irp, IO_STACK_LOCATION *s, ULONG code, ULONG_PTR 
                 else {
                     struct plh_pad_evt e = { PLH_PAD_EVT_PLUG, (ULONG)i, 0, 0, 0, 0, 0, 0, 0 };
                     g_t[i].used = 1; g_t[i].serial = in[1]; g_t[i].owner = s->FileObject;
+                    g_t[i].large_motor = 0; g_t[i].small_motor = 0; g_t[i].led = (UCHAR)i; g_t[i].ff_dirty = 0;
                     push(&e);
                 }
             }
@@ -198,12 +221,13 @@ static NTSTATUS bus_ioctl(IRP *irp, IO_STACK_LOCATION *s, ULONG code, ULONG_PTR 
         KeReleaseSpinLock(&g_lock, irql);
         return st;
     }
-    /* IOCTL_XUSB_REQUEST_NOTIFICATION: waits for host-to-device data (rumble / LED), kept pending. */
+    /* IOCTL_XUSB_REQUEST_NOTIFICATION: waits for host-to-device data (rumble / LED).
+     * If new FF data arrived while no IRP was pending, complete immediately; otherwise pend. */
     if (fn == VIGEM_FN_XUSB_NOTIFY) {
-        if (inl < 8 || outl == 0) return STATUS_INVALID_PARAMETER;
+        if (inl < 8) return STATUS_INVALID_PARAMETER;
+        if (outl < sizeof(struct xusb_notify_pkt)) return STATUS_BUFFER_TOO_SMALL;
         ULONG serial = in[1];
         int slot = -1;
-        logf_("pending ioctl %lx in=%lu out=%lu\n", code, inl, outl, 0);
         KeAcquireSpinLock(&g_lock, &irql);
         int ti = find(serial);
         if (ti < 0) {
@@ -213,6 +237,19 @@ static NTSTATUS bus_ioctl(IRP *irp, IO_STACK_LOCATION *s, ULONG code, ULONG_PTR 
         if (g_t[ti].owner != s->FileObject) {
             KeReleaseSpinLock(&g_lock, irql);
             return STATUS_ACCESS_DENIED;
+        }
+        if (g_t[ti].ff_dirty) {
+            struct xusb_notify_pkt *pkt = (struct xusb_notify_pkt *)in;
+            pkt->Size = sizeof(*pkt);
+            pkt->SerialNo = serial;
+            pkt->LargeMotor = g_t[ti].large_motor;
+            pkt->SmallMotor = g_t[ti].small_motor;
+            pkt->LedNumber = g_t[ti].led;
+            pkt->Pad = 0;
+            g_t[ti].ff_dirty = 0;
+            *info = sizeof(*pkt);
+            KeReleaseSpinLock(&g_lock, irql);
+            return STATUS_SUCCESS;
         }
         for (int k = 0; k < MAXPEND; k++) if (!g_pend[k].irp) { slot = k; break; }
         if (slot < 0) {
@@ -256,6 +293,51 @@ static NTSTATUS dispatch(DEVICE_OBJECT *dev, IRP *irp)
             while (n < max && g_qn) { out[n++] = g_q[g_qh]; g_qh = (g_qh + 1) % EVQ; g_qn--; }
             KeReleaseSpinLock(&g_lock, irql);
             info = n * sizeof(struct plh_pad_evt);
+        } else if (code == IOCTL_PLH_PAD_SET_FF) {
+            ULONG inl = s->Parameters.DeviceIoControl.InputBufferLength;
+            const struct plh_pad_ff_req *in_req = irp->AssociatedIrp.SystemBuffer;
+            if (inl < sizeof(struct plh_pad_ff_req) || !in_req) {
+                st = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            struct plh_pad_ff_req req = *in_req;
+            if (req.index >= PLH_PAD_SLOTS) {
+                st = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            IRP *notify_irp = NULL;
+            KeAcquireSpinLock(&g_lock, &irql);
+            if (!g_t[req.index].used) {
+                st = STATUS_DEVICE_DOES_NOT_EXIST;
+            } else {
+                ULONG serial = g_t[req.index].serial;
+                g_t[req.index].large_motor = req.large_motor;
+                g_t[req.index].small_motor = req.small_motor;
+                g_t[req.index].led = req.led;
+                for (int k = 0; k < MAXPEND; k++) {
+                    if (g_pend[k].irp && g_pend[k].serial == serial &&
+                        IoSetCancelRoutine(g_pend[k].irp, NULL)) {
+                        notify_irp = g_pend[k].irp;
+                        g_pend[k].irp = NULL;
+                        g_pend[k].serial = 0;
+                        break;
+                    }
+                }
+                if (notify_irp) {
+                    struct xusb_notify_pkt *pkt = (struct xusb_notify_pkt *)notify_irp->AssociatedIrp.SystemBuffer;
+                    pkt->Size = sizeof(*pkt);
+                    pkt->SerialNo = serial;
+                    pkt->LargeMotor = req.large_motor;
+                    pkt->SmallMotor = req.small_motor;
+                    pkt->LedNumber = req.led;
+                    pkt->Pad = 0;
+                    g_t[req.index].ff_dirty = 0;
+                } else {
+                    g_t[req.index].ff_dirty = 1;
+                }
+            }
+            KeReleaseSpinLock(&g_lock, irql);
+            if (notify_irp) complete(notify_irp, STATUS_SUCCESS, sizeof(struct xusb_notify_pkt));
         } else if (((code >> 16) & 0xFFFF) == VIGEM_DEVTYPE) {
             st = bus_ioctl(irp, s, code, &info);
             if (st == STATUS_PENDING) return st;

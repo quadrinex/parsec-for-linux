@@ -25,10 +25,27 @@
 #include "../../bridge/client/plh_client.h"
 
 static HHOOK hm, hk;
+static HWND g_layout_wnd;
 static struct plh_conn *conn;
 static int dry, passthrough, verbose;
+static int recenter_enabled;
+static int vscr_x, vscr_y, vscr_w, vscr_h;
+static volatile LONG recenter_pending;
+static volatile LONG recenter_in_progress;
+static LONG recenter_cx, recenter_cy;
 static volatile LONG sent, failed;
 static volatile LONG connected;
+
+#define EDGE_MARGIN 4
+#define WM_APP_RECENTER (WM_APP + 1)
+
+static void update_vscreen(void)
+{
+    vscr_x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    vscr_y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    vscr_w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    vscr_h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+}
 
 #define RING_CAP 4096
 static struct plh_input_ev ring[RING_CAP];
@@ -211,12 +228,28 @@ static LRESULT CALLBACK mouse_ll(int code, WPARAM wp, LPARAM lp)
     ev[0].time_ms = m->time;
     switch (wp) {
     case WM_MOUSEMOVE: {
+        /* Ignore synthetic callback generated while our own edge-recentering SetCursorPos runs. */
+        if (InterlockedCompareExchange(&recenter_in_progress, 0, 0) &&
+            m->pt.x == recenter_cx && m->pt.y == recenter_cy)
+            return CallNextHookEx(hm, code, wp, lp);
         POINT c;
+        int have_c = GetCursorPos(&c) != 0;
         ev[0].type = PLH_IEV_MOVE_ABS; ev[0].a = m->pt.x; ev[0].b = m->pt.y;
-        if (GetCursorPos(&c)) {
+        if (have_c) {
             ev[1].type = PLH_IEV_MOVE_REL; ev[1].flags = PLH_IEV_F_INFERRED;
             ev[1].a = m->pt.x - c.x; ev[1].b = m->pt.y - c.y; ev[1].time_ms = m->time;
             n = 2;
+        }
+        /* Edge recentering: keep Wine's cursor away from virtual screen borders so relative
+         * SendInput deltas from Parsec never clamp when turning 360 degrees in FPS games. */
+        if (recenter_enabled && !passthrough && g_layout_wnd && vscr_w >= 32 && vscr_h >= 32) {
+            int near_edge =
+                (m->pt.x <= vscr_x + EDGE_MARGIN || m->pt.x >= vscr_x + vscr_w - 1 - EDGE_MARGIN ||
+                 m->pt.y <= vscr_y + EDGE_MARGIN || m->pt.y >= vscr_y + vscr_h - 1 - EDGE_MARGIN ||
+                 (have_c && (c.x <= vscr_x + EDGE_MARGIN || c.x >= vscr_x + vscr_w - 1 - EDGE_MARGIN ||
+                             c.y <= vscr_y + EDGE_MARGIN || c.y >= vscr_y + vscr_h - 1 - EDGE_MARGIN)));
+            if (near_edge && InterlockedCompareExchange(&recenter_pending, 1, 0) == 0)
+                PostMessageW(g_layout_wnd, WM_APP_RECENTER, 0, 0);
         }
         break;
     }
@@ -250,6 +283,7 @@ static LRESULT CALLBACK kbd_ll(int code, WPARAM wp, LPARAM lp)
     if (code != HC_ACTION) return CallNextHookEx(hk, code, wp, lp);
     const KBDLLHOOKSTRUCT *k = (const KBDLLHOOKSTRUCT *)lp;
     if (!(k->flags & LLKHF_INJECTED)) return CallNextHookEx(hk, code, wp, lp);
+    if (k->dwExtraInfo == 0x504C4849u) return CallNextHookEx(hk, code, wp, lp); /* local winctl hotkey (e.g. Parsec Ctrl+F1 approve) */
     if (!dry && !InterlockedCompareExchange(&connected, 0, 0))
         return CallNextHookEx(hk, code, wp, lp);
     struct plh_input_ev ev;
@@ -270,7 +304,24 @@ static LRESULT CALLBACK kbd_ll(int code, WPARAM wp, LPARAM lp)
 
 static LRESULT CALLBACK layout_proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
 {
-    if (m == WM_DISPLAYCHANGE) { SetTimer(w, LAYOUT_TIMER, LAYOUT_DELAY_MS, NULL); return 0; }
+    if (m == WM_APP_RECENTER) {
+        InterlockedExchange(&recenter_pending, 0);
+        if (vscr_w >= 32 && vscr_h >= 32) {
+            LONG cx = vscr_x + vscr_w / 2;
+            LONG cy = vscr_y + vscr_h / 2;
+            recenter_cx = cx;
+            recenter_cy = cy;
+            InterlockedExchange(&recenter_in_progress, 1);
+            SetCursorPos((int)cx, (int)cy);
+            InterlockedExchange(&recenter_in_progress, 0);
+        }
+        return 0;
+    }
+    if (m == WM_DISPLAYCHANGE) {
+        update_vscreen();
+        SetTimer(w, LAYOUT_TIMER, LAYOUT_DELAY_MS, NULL);
+        return 0;
+    }
     if (m == WM_TIMER && wp == LAYOUT_TIMER) {
         KillTimer(w, LAYOUT_TIMER);
         if (dry) {
@@ -330,6 +381,15 @@ int main(int argc, char **argv)
         if (!worker_th) { fprintf(stderr, "CreateThread: %lu\n", GetLastError()); goto out; }
     }
 
+    const char *rc_env = getenv("PLH_INPUT_RECENTER");
+    const char *mm_env = getenv("PLH_INPUT_MOUSE_MODE");
+    if (rc_env && *rc_env) {
+        recenter_enabled = strcmp(rc_env, "0") != 0;
+    } else if (mm_env && (!strcmp(mm_env, "rel") || !strcmp(mm_env, "auto"))) {
+        recenter_enabled = 1;
+    }
+    update_vscreen();
+
     HINSTANCE hi = GetModuleHandleW(NULL);
     hm = SetWindowsHookExW(WH_MOUSE_LL, mouse_ll, hi, 0);
     hk = SetWindowsHookExW(WH_KEYBOARD_LL, kbd_ll, hi, 0);
@@ -339,7 +399,8 @@ int main(int argc, char **argv)
     WNDCLASSW wc = { .lpfnWndProc = layout_proc, .hInstance = hi, .lpszClassName = L"PlhInputHookLayout" };
     if (!RegisterClassW(&wc) || !(lw = CreateWindowExW(0, wc.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0, NULL, NULL, hi, NULL)))
         fprintf(stderr, "layout window: %lu\n", GetLastError());
-    printf("READY%s%s\n", dry ? " dry-run" : "", passthrough ? " passthrough" : "");
+    g_layout_wnd = lw;
+    printf("READY%s%s%s\n", dry ? " dry-run" : "", passthrough ? " passthrough" : "", recenter_enabled ? " recenter" : "");
     fflush(stdout);
     if (secs > 0) SetTimer(NULL, 1, (UINT)secs * 1000, NULL);
     MSG msg;
@@ -349,6 +410,7 @@ int main(int argc, char **argv)
     }
     rc = 0;
 out:
+    g_layout_wnd = NULL;
     if (hm) { UnhookWindowsHookEx(hm); hm = NULL; }
     if (hk) { UnhookWindowsHookEx(hk); hk = NULL; }
     if (lw) { DestroyWindow(lw); lw = NULL; }

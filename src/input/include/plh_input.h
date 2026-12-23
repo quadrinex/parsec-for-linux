@@ -43,8 +43,14 @@ struct plh_input {
 
 /* Native uinput backend. desktop = bounding rectangle of the desktop (NULL -> 0,0 5760x1080). */
 plh_input *plh_uinput_open(const plh_rect *desktop, char *err, size_t errlen);
-/* Backend libei (ei.c, untested, not built by default): EIS fd obtained from the RemoteDesktop portal. */
+/* Backend libei (ei.c): EIS fd obtained from the RemoteDesktop portal. */
 plh_input *plh_ei_open_fd(int fd, const plh_rect *desktop, char *err, size_t errlen);
+/* Acquire an EIS fd from $PLH_EI_FD or org.freedesktop.portal.RemoteDesktop via sd-bus. */
+plh_input *plh_ei_open_portal(const plh_rect *desktop, char *err, size_t errlen);
+/* Pollable fd for the libei context (-1 if in is not a libei backend). */
+int        plh_ei_fd(plh_input *in);
+/* Dispatch pending libei events (0 ok, <0 on disconnect/error). */
+int        plh_ei_dispatch(plh_input *in);
 
 /* Tests: same backend on arbitrary fds (pipes), no device created. */
 plh_input *plh_uinput_wrap_fds(const plh_rect *desktop, int kbd, int rel, int abs_);
@@ -61,6 +67,10 @@ int plh_kwin_set_flat_accel(const char *evnode, int timeout_ms, char *err, size_
 typedef struct plh_pad plh_pad;
 plh_pad *plh_pad_create(int index, char *err, size_t errlen);
 int  plh_pad_update(plh_pad *p, unsigned buttons, int lt, int rt, int lx, int ly, int rx, int ry);
+int  plh_pad_fd(const plh_pad *p);
+/* Non-blocking drain of EV_UINPUT/EV_FF events. Returns 1 if rumble motor state changed
+ * (writing 0..255 values to large_out/small_out), 0 if unchanged, <0 on fatal error. */
+int  plh_pad_handle_ff(plh_pad *p, uint8_t *large_out, uint8_t *small_out);
 void plh_pad_destroy(plh_pad *p);   /* removes the device */
 
 /* Generic helpers (validate and delegate to the backend). Returns 0 ok, <0 -errno. */
@@ -80,8 +90,8 @@ int plh_scancode_to_evdev(unsigned scan, int extended);
 int plh_vk_to_evdev(unsigned vk, int extended);
 int plh_evdev_from_name(const char *name);   /* "KEY_F24", "F24", "LEFTSHIFT"... */
 
-/* KWin layout (layout.c). */
-struct plh_output { char name[32]; int x, y, w, h; int priority; };
+/* KWin layout (layout.c). scale_x1000: 0 or 1000 means unscaled 1.0x (e.g. 1250 = 1.25x). */
+struct plh_output { char name[32]; int x, y, w, h; int priority; uint32_t scale_x1000; };
 /* Active outputs from "kscreen-doctor -o"; returns their count (<0 error). */
 int plh_kwin_outputs(struct plh_output *o, int max);
 int plh_parse_kscreen(const char *txt, struct plh_output *o, int max);   /* kscreen-doctor -o text */
@@ -111,6 +121,18 @@ void plh_translation_shift(int *tx, int *ty, int old_dx, int old_dy, int new_dx,
 struct plh_redir { plh_rect from, to; };
 /* Maps a Windows point through the first entry containing it (scaled); 1 mapped, 0 no entry. */
 int plh_redirect_map(const struct plh_redir *r, int n, int wx, int wy, int *kx, int *ky);
+
+/* Matched Windows -> KWin layout mapping (supports 1:1 and HiDPI fractional scaling). */
+struct plh_layout_map {
+    int tx, ty;                     /* KWin primary origin - Windows primary origin */
+    int scaled;                     /* 0 = 1:1 translation; 1 = per-monitor scaled mapping */
+    int nmon;                       /* number of matched monitors (<= 16) */
+    int primary_idx;                /* index in mon[] of the Windows primary monitor */
+    struct plh_redir mon[16];       /* from = Windows monitor rect, to = KWin logical rect */
+};
+int  plh_layout_match(const plh_rect *win, int nw, int win_primary,
+                      const struct plh_output *k, int nk, struct plh_layout_map *out);
+void plh_layout_map_point(const struct plh_layout_map *map, int wx, int wy, int *kx, int *ky);
 
 /* Absolute pointer device follows the desktop rect. 0 done/unchanged, 1 deferred (a button is
  * down; applied when the last one is released), <0 -errno. Keyboard and relative devices untouched. */

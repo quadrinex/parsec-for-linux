@@ -68,12 +68,18 @@ int plh_parse_kscreen(const char *txt, struct plh_output *o, int max)
             if (n < 0) n = 0;
             if (n >= max) break;
             memset(&o[n], 0, sizeof o[n]);
+            o[n].scale_x1000 = 1000;
             enabled = 0;
             sscanf(s, "Output: %*d %31s", o[n].name);
         } else if (n >= 0 && n < max) {
             if (!strncmp(s, "enabled", 7) || !strncmp(s, "disable unsupported", 19)) enabled = 1;
             else if (!strncmp(s, "priority ", 9)) o[n].priority = atoi(s + 9);
             else if (!strncmp(s, "Geometry:", 9)) sscanf(s, "Geometry: %d,%d %dx%d", &o[n].x, &o[n].y, &o[n].w, &o[n].h);
+            else if (!strncmp(s, "Scale:", 6) || !strncmp(s, "scale:", 6)) {
+                double sc = 0.0;
+                if (sscanf(s + 6, " %lf", &sc) == 1 && sc > 0.1 && sc <= 10.0)
+                    o[n].scale_x1000 = (uint32_t)(sc * 1000.0 + 0.5);
+            }
         }
     }
     if (n >= 0 && n < max && enabled && o[n].w > 0 && o[n].h > 0) n++;
@@ -146,32 +152,213 @@ int plh_redirect_map(const struct plh_redir *r, int n, int wx, int wy, int *kx, 
     return 0;
 }
 
-static int matches(const plh_rect *win, int nw, const struct plh_output *k, int nk, int tx, int ty)
+static int matches_exact(const plh_rect *win, int nw, const struct plh_output *k, int nk,
+                         int tx, int ty, int *map_idx)
 {
     for (int i = 0; i < nw; i++) {
-        int ok = 0;
-        for (int j = 0; j < nk && !ok; j++)
-            ok = win[i].x + tx == k[j].x && win[i].y + ty == k[j].y && win[i].w == k[j].w && win[i].h == k[j].h;
-        if (!ok) return 0;
+        int found = -1;
+        for (int j = 0; j < nk; j++) {
+            if (win[i].x + tx == k[j].x && win[i].y + ty == k[j].y &&
+                win[i].w == k[j].w && win[i].h == k[j].h) {
+                found = j;
+                break;
+            }
+        }
+        if (found < 0) return 0;
+        if (map_idx) map_idx[i] = found;
     }
     return 1;
+}
+
+static int iabs_diff(int a, int b)
+{
+    int64_t d = (int64_t)a - (int64_t)b;
+    return (int)(d < 0 ? -d : d);
+}
+
+static int scaled_dim_match(int ww, int wh, const struct plh_output *ko)
+{
+    if (ww <= 0 || wh <= 0 || ko->w <= 0 || ko->h <= 0) return 0;
+    uint32_t sc = ko->scale_x1000 ? ko->scale_x1000 : 1000u;
+    if (iabs_diff(ww, ko->w) <= 2 && iabs_diff(wh, ko->h) <= 2) return 1;
+    if (sc != 1000u) {
+        int pw = (int)(((int64_t)ko->w * (int64_t)sc + 500) / 1000);
+        int ph = (int)(((int64_t)ko->h * (int64_t)sc + 500) / 1000);
+        if (iabs_diff(ww, pw) <= 2 && iabs_diff(wh, ph) <= 2) return 1;
+        int lw = (int)(((int64_t)ko->w * 1000 + (int64_t)(sc / 2)) / (int64_t)sc);
+        int lh = (int)(((int64_t)ko->h * 1000 + (int64_t)(sc / 2)) / (int64_t)sc);
+        if (iabs_diff(ww, lw) <= 2 && iabs_diff(wh, lh) <= 2) return 1;
+    }
+    return 0;
+}
+
+static int rel_order_ok(const plh_rect *wa, const plh_rect *wb,
+                        const struct plh_output *ka, const struct plh_output *kb)
+{
+    int64_t wdx = (2 * (int64_t)wb->x + wb->w) - (2 * (int64_t)wa->x + wa->w);
+    int64_t kdx = (2 * (int64_t)kb->x + kb->w) - (2 * (int64_t)ka->x + ka->w);
+    int64_t wdy = (2 * (int64_t)wb->y + wb->h) - (2 * (int64_t)wa->y + wa->h);
+    int64_t kdy = (2 * (int64_t)kb->y + kb->h) - (2 * (int64_t)ka->y + ka->h);
+    if (wdx > (int64_t)wa->w / 2 && kdx <= 0) return 0;
+    if (wdx < -(int64_t)wa->w / 2 && kdx >= 0) return 0;
+    if (wdy > (int64_t)wa->h / 2 && kdy <= 0) return 0;
+    if (wdy < -(int64_t)wa->h / 2 && kdy >= 0) return 0;
+    return 1;
+}
+
+struct scaled_search {
+    const plh_rect *win;
+    int nw, primary;
+    const struct plh_output *k;
+    int nk;
+    int matched[16];
+    unsigned char used_k[64];
+};
+
+static int match_scaled_rec(struct scaled_search *s, int wi)
+{
+    if (wi == s->nw) return 1;
+    if (wi == s->primary) return match_scaled_rec(s, wi + 1);
+    for (int j = 0; j < s->nk; j++) {
+        if (j < (int)sizeof s->used_k && s->used_k[j]) continue;
+        if (!scaled_dim_match(s->win[wi].w, s->win[wi].h, &s->k[j])) continue;
+        int ok = 1;
+        for (int prev = 0; prev < s->nw && ok; prev++) {
+            if (prev == wi || s->matched[prev] < 0) continue;
+            if (!rel_order_ok(&s->win[prev], &s->win[wi], &s->k[s->matched[prev]], &s->k[j]))
+                ok = 0;
+        }
+        if (!ok) continue;
+        s->matched[wi] = j;
+        if (j < (int)sizeof s->used_k) s->used_k[j] = 1;
+        if (match_scaled_rec(s, wi + 1)) return 1;
+        s->matched[wi] = -1;
+        if (j < (int)sizeof s->used_k) s->used_k[j] = 0;
+    }
+    return 0;
+}
+
+int plh_layout_match(const plh_rect *win, int nw, int win_primary,
+                     const struct plh_output *k, int nk, struct plh_layout_map *out)
+{
+    if (!win || !k || !out || nw <= 0 || nw > 16 || nk <= 0) return -1;
+    int p = (win_primary >= 0 && win_primary < nw) ? win_primary : 0;
+    int has_real = 0, has_scale = 0;
+    for (int j = 0; j < nk; j++) {
+        if (!plh_output_is_virtual(k[j].name)) has_real = 1;
+        if (k[j].scale_x1000 != 0 && k[j].scale_x1000 != 1000) has_scale = 1;
+    }
+
+    /* Pass 1: exact 1:1 translation match (unscaled or Wine already in logical coordinates). */
+    int found = 0, best = 0;
+    int best_tx = 0, best_ty = 0;
+    int best_idx[16];
+    for (int j = 0; j < nk; j++) {
+        if (has_real && plh_output_is_virtual(k[j].name)) continue;
+        int cx = k[j].x - win[p].x, cy = k[j].y - win[p].y;
+        int idx[16];
+        if (!matches_exact(win, nw, k, nk, cx, cy, idx)) continue;
+        int score = (k[j].priority == 1) ? 2 : 1;
+        if (score > best) {
+            best = score;
+            best_tx = cx;
+            best_ty = cy;
+            memcpy(best_idx, idx, (size_t)nw * sizeof idx[0]);
+            found = 1;
+        }
+    }
+    if (found) {
+        memset(out, 0, sizeof *out);
+        out->tx = best_tx;
+        out->ty = best_ty;
+        out->scaled = 0;
+        out->nmon = nw;
+        out->primary_idx = p;
+        for (int i = 0; i < nw; i++) {
+            const struct plh_output *ko = &k[best_idx[i]];
+            out->mon[i].from = win[i];
+            out->mon[i].to = (plh_rect){ ko->x, ko->y, ko->w, ko->h };
+        }
+        return 0;
+    }
+
+    /* Pass 2: HiDPI / fractional scaling match when exact 1:1 failed. */
+    if (!has_scale) return -1;
+    best = 0;
+    for (int jp = 0; jp < nk; jp++) {
+        if (has_real && plh_output_is_virtual(k[jp].name)) continue;
+        if (!scaled_dim_match(win[p].w, win[p].h, &k[jp])) continue;
+        struct scaled_search ss;
+        memset(&ss, 0, sizeof ss);
+        ss.win = win; ss.nw = nw; ss.primary = p; ss.k = k; ss.nk = nk;
+        for (int i = 0; i < 16; i++) ss.matched[i] = -1;
+        ss.matched[p] = jp;
+        if (jp < (int)sizeof ss.used_k) ss.used_k[jp] = 1;
+        if (!match_scaled_rec(&ss, 0)) continue;
+        int score = (k[jp].priority == 1) ? 2 : 1;
+        if (score > best) {
+            best = score;
+            best_tx = k[jp].x - win[p].x;
+            best_ty = k[jp].y - win[p].y;
+            memcpy(best_idx, ss.matched, (size_t)nw * sizeof best_idx[0]);
+            found = 1;
+        }
+    }
+    if (!found) return -1;
+
+    memset(out, 0, sizeof *out);
+    out->tx = best_tx;
+    out->ty = best_ty;
+    out->scaled = 1;
+    out->nmon = nw;
+    out->primary_idx = p;
+    for (int i = 0; i < nw; i++) {
+        const struct plh_output *ko = &k[best_idx[i]];
+        out->mon[i].from = win[i];
+        out->mon[i].to = (plh_rect){ ko->x, ko->y, ko->w, ko->h };
+    }
+    return 0;
+}
+
+static int64_t div_floor(int64_t num, int64_t den)
+{
+    int64_t q = num / den;
+    int64_t r = num % den;
+    if (r < 0) q--;
+    return q;
+}
+
+void plh_layout_map_point(const struct plh_layout_map *map, int wx, int wy, int *kx, int *ky)
+{
+    if (!map || !kx || !ky) return;
+    if (!map->scaled || map->nmon <= 0) {
+        *kx = (int)((int64_t)wx + (int64_t)map->tx);
+        *ky = (int)((int64_t)wy + (int64_t)map->ty);
+        return;
+    }
+    if (plh_redirect_map(map->mon, map->nmon, wx, wy, kx, ky)) return;
+    int pi = (map->primary_idx >= 0 && map->primary_idx < map->nmon) ? map->primary_idx : 0;
+    const plh_rect *f = &map->mon[pi].from;
+    const plh_rect *t = &map->mon[pi].to;
+    if (f->w > 0 && f->h > 0 && t->w > 0 && t->h > 0) {
+        int64_t dx = (int64_t)wx - (int64_t)f->x;
+        int64_t dy = (int64_t)wy - (int64_t)f->y;
+        *kx = (int)((int64_t)t->x + div_floor(dx * (int64_t)t->w, (int64_t)f->w));
+        *ky = (int)((int64_t)t->y + div_floor(dy * (int64_t)t->h, (int64_t)f->h));
+    } else {
+        *kx = (int)((int64_t)wx + (int64_t)map->tx);
+        *ky = (int)((int64_t)wy + (int64_t)map->ty);
+    }
 }
 
 int plh_layout_translation(const plh_rect *win, int nw, int win_primary,
                            const struct plh_output *k, int nk, int *tx, int *ty)
 {
-    int found = 0, best = 0;
-    if (nw <= 0 || nk <= 0) return -1;
-    int p = (win_primary >= 0 && win_primary < nw) ? win_primary : 0;
-    for (int j = 0; j < nk; j++) {
-        if (plh_output_is_virtual(k[j].name)) continue;   /* never an anchor for the Windows primary */
-        int cx = k[j].x - win[p].x, cy = k[j].y - win[p].y;
-        if (!matches(win, nw, k, nk, cx, cy)) continue;
-        /* tie-break: prefer the primary KWin output (priority 1) for the Windows primary */
-        int score = k[j].priority == 1 ? 2 : 1;
-        if (score > best) { best = score; *tx = cx; *ty = cy; found = 1; }
-    }
-    return found ? 0 : -1;
+    struct plh_layout_map m;
+    if (plh_layout_match(win, nw, win_primary, k, nk, &m) != 0) return -1;
+    if (tx) *tx = m.tx;
+    if (ty) *ty = m.ty;
+    return 0;
 }
 
 int plh_kwin_primary_translation(const struct plh_output *k, int nk, int *tx, int *ty)
@@ -193,7 +380,7 @@ int plh_parse_wlr_randr(const char *txt, struct plh_output *o, int max)
     for (char *l = strtok_r(copy, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {
         if (*l != ' ' && *l != '\t') {
             if (n < max) {
-                memset(&o[n], 0, sizeof o[n]); en = 1; skip = 0;
+                memset(&o[n], 0, sizeof o[n]); o[n].scale_x1000 = 1000; en = 1; skip = 0;
                 sscanf(l, "%31s", o[n].name);
                 n++;
             } else {
@@ -206,6 +393,11 @@ int plh_parse_wlr_randr(const char *txt, struct plh_output *o, int max)
         char *s = l; while (*s == ' ' || *s == '\t') s++;
         if (!strncmp(s, "Enabled:", 8)) en = !strstr(s, "no");
         else if (!strncmp(s, "Position:", 9)) sscanf(s, "Position: %d,%d", &c->x, &c->y);
+        else if (!strncmp(s, "Scale:", 6)) {
+            double sc = 0.0;
+            if (sscanf(s + 6, " %lf", &sc) == 1 && sc > 0.1 && sc <= 10.0)
+                c->scale_x1000 = (uint32_t)(sc * 1000.0 + 0.5);
+        }
         else if (strstr(s, "(current)")) sscanf(s, "%dx%d", &c->w, &c->h);
         if (!en) { c->w = 0; c->h = 0; }
     }
@@ -235,7 +427,7 @@ int plh_parse_xrandr(const char *txt, struct plh_output *o, int max)
         if (w <= 0 || h <= 0) continue;
         memset(&o[n], 0, sizeof o[n]);
         snprintf(o[n].name, sizeof o[n].name, "%s", name);
-        o[n].x = x; o[n].y = y; o[n].w = w; o[n].h = h; o[n].priority = prim;
+        o[n].x = x; o[n].y = y; o[n].w = w; o[n].h = h; o[n].priority = prim; o[n].scale_x1000 = 1000;
         n++;
     }
     free(copy);
@@ -276,6 +468,13 @@ int plh_parse_sway_json(const char *txt, struct plh_output *o, int max)
         memset(&o[n], 0, sizeof o[n]);
         snprintf(o[n].name, sizeof o[n].name, "%s", name);
         o[n].x = x; o[n].y = y; o[n].w = w; o[n].h = h;
+        o[n].scale_x1000 = 1000;
+        const char *sc_field = strstr(q, "\"scale\"");
+        if (sc_field && (!nx || sc_field < nx)) {
+            double sc = 0.0;
+            if (sscanf(sc_field, "\"scale\": %lf", &sc) == 1 && sc > 0.1 && sc <= 10.0)
+                o[n].scale_x1000 = (uint32_t)(sc * 1000.0 + 0.5);
+        }
         if (!x && !y) o[n].priority = 1;
         n++;
         p = r + 6;

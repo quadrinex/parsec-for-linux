@@ -43,8 +43,8 @@ int main(void)
     plh_norm65535_to_px(&vs, 65535, 65535, &x, &y); CHECK(x == 5759 && y == 1079, "norm max -> 5759,1079");
     plh_norm65535_to_px(&vs, 32768, 32768, &x, &y); CHECK(x == 2880 && y == 540, "norm milieu -> 2880,540");
     /* Windows -> KWin translation: sample layout (KWin primary at 1920,0) */
-    struct plh_output k[3] = { {"HDMI-A-1", 0, 0, 1920, 1080, 3}, {"HDMI-A-2", 3840, 0, 1920, 1080, 2},
-                               {"DP-2", 1920, 0, 1920, 1080, 1} };
+    struct plh_output k[3] = { {"HDMI-A-1", 0, 0, 1920, 1080, 3, 1000}, {"HDMI-A-2", 3840, 0, 1920, 1080, 2, 1000},
+                               {"DP-2", 1920, 0, 1920, 1080, 1, 1000} };
     plh_rect w[3] = { {0, 0, 1920, 1080}, {1920, 0, 1920, 1080}, {-1920, 0, 1920, 1080} };
     int tx = 0, ty = 0;
     CHECK(plh_layout_translation(w, 3, 0, k, 3, &tx, &ty) == 0 && tx == 1920 && ty == 0, "translation Windows->KWin = +1920,0");
