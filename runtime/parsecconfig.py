@@ -249,3 +249,247 @@ def teams_delete_invite(api_key, team_id, invite_id):
     if not tid or not iid:
         raise ValueError("Team ID and Invite ID are required")
     return _teams_request(api_key, "DELETE", f"/teams/{tid}/guest-access-invites/{iid}")
+
+
+# ---- Parsec hotkey.json (MTY_Mod bitmask + USB HID Usage Page 0x07 keycodes) ----
+
+MTY_MOD_LSHIFT = 0x0001
+MTY_MOD_RSHIFT = 0x0002
+MTY_MOD_LCTRL = 0x0040
+MTY_MOD_RCTRL = 0x0080
+MTY_MOD_LALT = 0x0100
+MTY_MOD_RALT = 0x0200
+MTY_MOD_LWIN = 0x0400
+MTY_MOD_RWIN = 0x0800
+
+# (action_id, category, label, default_mod, default_key, default_global, description)
+KNOWN_HOTKEYS = [
+    ("accept_all", "Host", "Accept all guests", MTY_MOD_LCTRL, 58, True,
+     "Approve all pending incoming guest connection requests (default Ctrl+F1)."),
+    ("kick_all", "Host", "Kick all guests", MTY_MOD_LCTRL, 60, True,
+     "Disconnect all currently connected guests (default Ctrl+F3)."),
+    ("ignore", "Host", "Ignore / Reject pending", 0, 0, False,
+     "Ignore or reject pending incoming guest requests (unbound by default)."),
+    ("menu", "Client", "Toggle overlay menu", MTY_MOD_LCTRL | MTY_MOD_LSHIFT, 16, False,
+     "Open or close the Parsec overlay menu (default Ctrl+Shift+M)."),
+    ("chat", "Client", "Toggle chat", MTY_MOD_LCTRL | MTY_MOD_LSHIFT, 6, False,
+     "Open or close the Parsec chat drawer (default Ctrl+Shift+C)."),
+    ("display", "Client", "Switch display", MTY_MOD_LCTRL | MTY_MOD_LSHIFT, 7, False,
+     "Cycle to the next host display (default Ctrl+Shift+D)."),
+    ("immersive", "Client", "Immersive mode", MTY_MOD_LCTRL | MTY_MOD_LSHIFT, 12, False,
+     "Pass system shortcuts like Alt+Tab / Super to the host (default Ctrl+Shift+I)."),
+    ("window_mode", "Client", "Windowed / Fullscreen", MTY_MOD_LCTRL | MTY_MOD_LSHIFT, 26, False,
+     "Switch between fullscreen and windowed mode (default Ctrl+Shift+W)."),
+    ("screen", "Client", "Screen / Screenshot", MTY_MOD_LCTRL | MTY_MOD_LSHIFT, 22, False,
+     "Capture screenshot or screen action (default Ctrl+Shift+S)."),
+    ("pen", "Client", "Pen / Tablet mode", MTY_MOD_LCTRL | MTY_MOD_LSHIFT, 19, False,
+     "Toggle drawing tablet / pen input passthrough (default Ctrl+Shift+P)."),
+    ("detach", "Client", "Detach cursor / focus", MTY_MOD_LCTRL | MTY_MOD_LALT, 29, False,
+     "Release captured mouse and keyboard focus (default Ctrl+Alt+Z)."),
+    ("disconnect", "Client", "Disconnect session", MTY_MOD_LCTRL | MTY_MOD_LALT, 53, False,
+     "Disconnect from the remote host (default Ctrl+Alt+`)."),
+    ("sas", "Client", "Send Ctrl+Alt+Del (SAS)", MTY_MOD_LCTRL | MTY_MOD_LALT, 77, False,
+     "Send Secure Attention Sequence (Ctrl+Alt+Del) (default Ctrl+Alt+End)."),
+]
+
+KNOWN_HOTKEYS_BY_ID = {row[0]: row for row in KNOWN_HOTKEYS}
+
+# USB HID Usage ID (Page 0x07) -> (display_label, winctl_token)
+HID_TO_KEY = {}
+for _i in range(26):
+    _ch = chr(ord("A") + _i)
+    HID_TO_KEY[4 + _i] = (_ch, _ch.lower())
+for _i in range(9):
+    _d = str(_i + 1)
+    HID_TO_KEY[30 + _i] = (_d, _d)
+HID_TO_KEY[39] = ("0", "0")
+HID_TO_KEY.update({
+    40: ("Enter", "enter"),
+    41: ("Esc", "esc"),
+    42: ("Backspace", "backspace"),
+    43: ("Tab", "tab"),
+    44: ("Space", "space"),
+    45: ("-", "minus"),
+    46: ("=", "equal"),
+    47: ("[", "lbracket"),
+    48: ("]", "rbracket"),
+    49: ("\\", "backslash"),
+    51: (";", "semicolon"),
+    52: ("'", "apostrophe"),
+    53: ("`", "grave"),
+    54: (",", "comma"),
+    55: (".", "period"),
+    56: ("/", "slash"),
+    70: ("PrintScreen", "printscreen"),
+    73: ("Insert", "insert"),
+    74: ("Home", "home"),
+    75: ("PageUp", "pageup"),
+    76: ("Delete", "delete"),
+    77: ("End", "end"),
+    78: ("PageDown", "pagedown"),
+    79: ("Right", "right"),
+    80: ("Left", "left"),
+    81: ("Down", "down"),
+    82: ("Up", "up"),
+})
+for _i in range(12):
+    HID_TO_KEY[58 + _i] = (f"F{_i + 1}", f"f{_i + 1}")
+for _i in range(12):
+    HID_TO_KEY[104 + _i] = (f"F{_i + 13}", f"f{_i + 13}")
+
+WINCTL_TOKEN_TO_HID = {tok: hid for hid, (_disp, tok) in HID_TO_KEY.items()}
+WINCTL_TOKEN_TO_HID.update({"return": 40, "escape": 41, "backtick": 53, "del": 76, "pgup": 75, "pgdn": 78})
+
+
+def hotkey_json_path():
+    return parsec_dir() / "hotkey.json"
+
+
+def hotkey_to_str(mod, key):
+    """Formats a Parsec (mod, hid_key) pair into human-readable text like 'Ctrl+F1'."""
+    if not key:
+        return "(Unbound)"
+    parts = []
+    if mod & (MTY_MOD_LCTRL | MTY_MOD_RCTRL):
+        parts.append("Ctrl")
+    if mod & (MTY_MOD_LALT | MTY_MOD_RALT):
+        parts.append("Alt")
+    if mod & (MTY_MOD_LSHIFT | MTY_MOD_RSHIFT):
+        parts.append("Shift")
+    if mod & (MTY_MOD_LWIN | MTY_MOD_RWIN):
+        parts.append("Super")
+    disp = HID_TO_KEY.get(int(key), (f"Key#{int(key)}", ""))[0]
+    parts.append(disp)
+    return "+".join(parts)
+
+
+def hotkey_to_winctl(mod, key):
+    """Converts a Parsec (mod, hid_key) pair into a winctl.exe combo like 'ctrl+f1' (or '' if unbound)."""
+    if not key:
+        return ""
+    entry = HID_TO_KEY.get(int(key))
+    if not entry or not entry[1]:
+        return ""
+    parts = []
+    if mod & MTY_MOD_RCTRL and not (mod & MTY_MOD_LCTRL):
+        parts.append("rctrl")
+    elif mod & (MTY_MOD_LCTRL | MTY_MOD_RCTRL):
+        parts.append("ctrl")
+    if mod & MTY_MOD_RALT and not (mod & MTY_MOD_LALT):
+        parts.append("ralt")
+    elif mod & (MTY_MOD_LALT | MTY_MOD_RALT):
+        parts.append("alt")
+    if mod & MTY_MOD_RSHIFT and not (mod & MTY_MOD_LSHIFT):
+        parts.append("rshift")
+    elif mod & (MTY_MOD_LSHIFT | MTY_MOD_RSHIFT):
+        parts.append("shift")
+    if mod & (MTY_MOD_LWIN | MTY_MOD_RWIN):
+        parts.append("win")
+    parts.append(entry[1])
+    return "+".join(parts)
+
+
+def str_to_hotkey(combo):
+    """Parses a combo string like 'ctrl+shift+m' or 'Ctrl+F1' -> (mod, hid_key)."""
+    s = str(combo).strip().lower()
+    if not s or s in ("none", "unbound", "(unbound)"):
+        return 0, 0
+    mod = 0
+    key = 0
+    for tok in s.split("+"):
+        t = tok.strip()
+        if not t:
+            continue
+        if t in ("ctrl", "control", "lctrl"):
+            mod |= MTY_MOD_LCTRL
+        elif t == "rctrl":
+            mod |= MTY_MOD_RCTRL
+        elif t in ("alt", "lalt"):
+            mod |= MTY_MOD_LALT
+        elif t == "ralt":
+            mod |= MTY_MOD_RALT
+        elif t in ("shift", "lshift"):
+            mod |= MTY_MOD_LSHIFT
+        elif t == "rshift":
+            mod |= MTY_MOD_RSHIFT
+        elif t in ("win", "super", "meta", "lwin"):
+            mod |= MTY_MOD_LWIN
+        elif t in WINCTL_TOKEN_TO_HID:
+            key = WINCTL_TOKEN_TO_HID[t]
+        else:
+            raise ValueError(f"unknown key token: {tok!r}")
+    if key == 0:
+        raise ValueError(f"hotkey missing non-modifier key: {combo!r}")
+    return mod, key
+
+
+def default_hotkeys():
+    return {
+        aid: {"mod": dmod, "key": dkey, "global": bool(dglob)}
+        for aid, _cat, _lbl, dmod, dkey, dglob, _desc in KNOWN_HOTKEYS
+    }
+
+
+def read_hotkeys(path=None):
+    """Reads Parsec's hotkey.json -> {action_id: {'mod': int, 'key': int, 'global': bool}}."""
+    p = Path(path) if path is not None else hotkey_json_path()
+    out = default_hotkeys()
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return out
+    if not isinstance(data, dict):
+        return out
+    for k, v in data.items():
+        if isinstance(v, dict):
+            out[str(k)] = {
+                "mod": int(v.get("mod", 0)),
+                "key": int(v.get("key", 0)),
+                "global": bool(v.get("global", False)),
+            }
+    return out
+
+
+def write_hotkeys(hotkeys, path=None):
+    """Atomically writes Parsec's hotkey.json with a .bak backup and strict JSON validation."""
+    p = Path(path) if path is not None else hotkey_json_path()
+    cleaned = {}
+    for k, v in hotkeys.items():
+        if not isinstance(k, str) or not _KEY_RE.fullmatch(k):
+            raise ValueError(f"invalid hotkey action name: {k!r}")
+        cleaned[k] = {
+            "mod": int(v.get("mod", 0)),
+            "key": int(v.get("key", 0)),
+            "global": bool(v.get("global", False)),
+        }
+    text = json.dumps(cleaned, indent="\t") + "\n"
+    json.loads(text)
+
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if p.exists():
+        try:
+            shutil.copy2(p, p.with_suffix(".json.bak"))
+        except OSError:
+            pass
+    fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=".hotkey.json.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return p
+
+
+def get_action_winctl_combo(action, fallback="", path=None):
+    """Resolves a Parsec hotkey action (e.g. 'accept_all', 'kick_all', 'ignore') to a winctl combo."""
+    hk = read_hotkeys(path).get(action)
+    if hk and hk.get("key"):
+        combo = hotkey_to_winctl(hk["mod"], hk["key"])
+        if combo:
+            return combo
+    return fallback
