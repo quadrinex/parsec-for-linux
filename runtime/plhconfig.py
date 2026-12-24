@@ -20,9 +20,14 @@ RUNTIME = ROOT / "runtime"
 # key -> (label, default). Defaults are those of runtime/run-parsec.sh when the key is absent.
 OPTIONS = {
     "PLH_ENABLE_AMF": ("Hardware video encoding (AMF API over VA-API)", "1"),
+    "PLH_CAP_DMABUF": ("Zero-copy DMA-BUF capture to encoder", "1"),
     "PLH_ENABLE_INPUT": ("Remote keyboard and mouse", "1"),
-    "PLH_ENABLE_GAMEPAD": ("Remote gamepads", "1"),
-    "PLH_ENABLE_CLIPBOARD": ("Text clipboard sharing", "1"),
+    "PLH_INPUT_MOUSE_MODE": ("Remote mouse mode (abs / auto FPS / rel)", "abs"),
+    "PLH_INPUT_BACKEND": ("Linux input injection backend", "uinput"),
+    "PLH_ENABLE_GAMEPAD": ("Remote gamepads (with rumble)", "1"),
+    "PLH_ENABLE_CLIPBOARD": ("Clipboard sharing (text and images)", "1"),
+    "PLH_CLIP_LEGACY": ("Legacy file-polling clipboard mode", "0"),
+    "PLH_BRIDGE_PREFER_UNIX": ("Prefer Win32 AF_UNIX bridge transport (experimental)", "0"),
     "PLH_BRIDGE_VERBOSE": ("Verbose bridge log (for bug reports)", "0"),
     "PLH_VIRTUAL_DISPLAY": ("Offer a virtual display", "0"),
     "PLH_VIRTUAL_DISPLAY_AUTO": ("Use a virtual display when the screens are off", "0"),
@@ -32,6 +37,8 @@ OPTIONS = {
 # Options that are not on/off switches: key -> allowed values (first = default). A settings window must offer
 # these as a choice, not as a checkbox; see valid_mode() for the accepted free-form syntax.
 CHOICES = {
+    "PLH_INPUT_MOUSE_MODE": ["abs", "auto", "rel"],
+    "PLH_INPUT_BACKEND": ["uinput", "ei"],
     "PLH_VIRTUAL_DISPLAY_MODE": ["1920x1080", "2560x1440", "1280x720", "3840x2160"],
 }
 
@@ -108,7 +115,9 @@ def write(updates, path=None):
     for k, v in updates.items():
         if not isinstance(k, str) or not _KEY_RE.fullmatch(k) or _UNSAFE_VAL_RE.search(str(v)):
             raise ValueError(f"unsafe setting {k!r}")
-        if k in CHOICES and not valid_mode(v):
+        if k == "PLH_VIRTUAL_DISPLAY_MODE" and not valid_mode(v):
+            raise ValueError(f"invalid value for {k}: {v!r}")
+        elif k in CHOICES and k != "PLH_VIRTUAL_DISPLAY_MODE" and str(v) not in CHOICES[k]:
             raise ValueError(f"invalid value for {k}: {v!r}")
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.parent / f".{path.name}.lock"
