@@ -69,15 +69,24 @@ static void clamp_vout_size(uint32_t *wp, uint32_t *hp)
 static void parse_mode(uint32_t *w, uint32_t *h, uint32_t *r)
 {
     uint32_t ww = 1920, hh = 1080, rr = 60;
+    int explicit_hz = 0;
     const char *m = getenv("PLH_VIRTUAL_DISPLAY_MODE");
     if (m && m[0]) {
         unsigned a = 0, b = 0, c = 0;
         int n = sscanf(m, "%ux%u@%u", &a, &b, &c);
         if (n >= 2 && a >= 320 && b >= 200 && a <= 8192 && b <= 8192) {
             ww = a; hh = b;
-            if (n == 3 && c >= 24 && c <= 240) rr = c;
+            if (n == 3 && c >= 24 && c <= 240) { rr = c; explicit_hz = 1; }
         } else {
             PLH_WARN(MOD, "bad PLH_VIRTUAL_DISPLAY_MODE '%s', using 1920x1080", m);
+        }
+    }
+    if (!explicit_hz) {
+        const char *hz = getenv("PLH_VIRTUAL_DISPLAY_HZ");
+        if (hz && hz[0]) {
+            unsigned long v = strtoul(hz, NULL, 10);
+            if (v >= 24 && v <= 240) rr = (uint32_t)v;
+            else PLH_WARN(MOD, "bad PLH_VIRTUAL_DISPLAY_HZ '%s', using %u", hz, rr);
         }
     }
     clamp_vout_size(&ww, &hh);
