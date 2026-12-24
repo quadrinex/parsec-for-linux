@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <drm/drm_fourcc.h>
 #include "cap_internal.h"
@@ -437,11 +438,18 @@ static void failover_tick(void *data)
             break;
         }
     }
-    /* 2. Another real output with matching resolution (e.g. turned off DP-2 while HDMI-A-1 stays on) */
+    /* 2. Another real output with matching resolution (prefer PLH_DEFAULT_DISPLAY, then primary) */
     if (!pick) {
+        const char *def_disp = getenv("PLH_DEFAULT_DISPLAY");
+        if (def_disp && (!*def_disp || !strcasecmp(def_disp, "auto"))) def_disp = NULL;
         for (int i = 0; i < n; i++) {
             if (outs[i].flags & PLH_CAP_OUTPUT_VIRTUAL) continue;
             if (outs[i].width != s->width || outs[i].height != s->height) continue;
+            if (def_disp && !strcasecmp(outs[i].name, def_disp)) {
+                pick = &outs[i];
+                pick_kind = 2;
+                break;
+            }
             if (!pick || (outs[i].flags & PLH_CAP_OUTPUT_PRIMARY)) {
                 pick = &outs[i];
                 pick_kind = 2;

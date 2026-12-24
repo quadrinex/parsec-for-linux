@@ -721,6 +721,8 @@ static LUID g_adapter_luid;
 static int g_have_luid;
 static IDXGIOutput *g_ph;                     /* pinned placeholder object */
 static struct vd_state { int active; RECT rect; WCHAR name[32]; DWORD hz; int real_listed; } g_vd;  /* guarded by g_lock */
+static RECT g_def_rect;                       /* Windows rect for PLH_DEFAULT_DISPLAY (guarded by g_lock) */
+static int g_have_def_rect;                   /* 1 when g_def_rect is valid */
 static LONG g_vout_users;
 static ULONGLONG g_grace_deadline;             /* GetTickCount64() after which an idle output may be destroyed */
 static int g_grace_armed;                      /* an idle output is waiting for its grace deadline */
@@ -783,21 +785,55 @@ static HRESULT STDMETHODCALLTYPE my_GetDesc1(IDXGIOutput6 *s, DXGI_OUTPUT_DESC1 
     return hr;
 }
 
-static HRESULT STDMETHODCALLTYPE my_EnumOutputs(IDXGIAdapter *s, UINT i, IDXGIOutput **o)
+static int adapter_matches(IDXGIAdapter *s)
 {
-    HRESULT hr = g_orig_enumout(s, i, o);
-    { static volatile LONG n; if (diag_on() && InterlockedIncrement(&n) <= 300)
-        dlog("IDXGIAdapter::EnumOutputs(%u) tid %lu -> 0x%08lx obj %p", i, (unsigned long)GetCurrentThreadId(), hr, (hr == S_OK && o) ? (void *)*o : NULL); }
-    if (hr != DXGI_ERROR_NOT_FOUND || !o) return hr;
     if (g_have_luid) {
         DXGI_ADAPTER_DESC ad;
-        if (FAILED(IDXGIAdapter_GetDesc(s, &ad)) ||
-            ad.AdapterLuid.LowPart != g_adapter_luid.LowPart ||
-            ad.AdapterLuid.HighPart != g_adapter_luid.HighPart)
-            return hr;
-    } else if (s != g_adapter) {
-        return hr;
+        return SUCCEEDED(IDXGIAdapter_GetDesc(s, &ad)) &&
+               ad.AdapterLuid.LowPart == g_adapter_luid.LowPart &&
+               ad.AdapterLuid.HighPart == g_adapter_luid.HighPart;
     }
+    return s == g_adapter;
+}
+
+static int find_default_orig_idx(IDXGIAdapter *s, RECT def_r)
+{
+    for (UINT k = 0; k < 16; k++) {
+        IDXGIOutput *tmp = NULL;
+        if (g_orig_enumout(s, k, &tmp) != S_OK || !tmp) break;
+        DXGI_OUTPUT_DESC dd;
+        int match = SUCCEEDED(g_orig_getdesc(tmp, &dd)) &&
+                    dd.DesktopCoordinates.left == def_r.left &&
+                    dd.DesktopCoordinates.top == def_r.top &&
+                    dd.DesktopCoordinates.right == def_r.right &&
+                    dd.DesktopCoordinates.bottom == def_r.bottom;
+        IDXGIOutput_Release(tmp);
+        if (match) return (int)k;
+    }
+    return -1;
+}
+
+static HRESULT STDMETHODCALLTYPE my_EnumOutputs(IDXGIAdapter *s, UINT i, IDXGIOutput **o)
+{
+    UINT orig_i = i;
+    int have_def = 0;
+    RECT def_r = {0};
+    glock();
+    have_def = g_have_def_rect;
+    def_r = g_def_rect;
+    LeaveCriticalSection(&g_lock);
+    if (have_def && adapter_matches(s)) {
+        int def_idx = find_default_orig_idx(s, def_r);
+        if (def_idx > 0) {
+            if (i == 0) orig_i = (UINT)def_idx;
+            else if ((int)i <= def_idx) orig_i = i - 1;
+        }
+    }
+    HRESULT hr = g_orig_enumout(s, orig_i, o);
+    { static volatile LONG n; if (diag_on() && InterlockedIncrement(&n) <= 300)
+        dlog("IDXGIAdapter::EnumOutputs(%u->%u) tid %lu -> 0x%08lx obj %p", i, orig_i, (unsigned long)GetCurrentThreadId(), hr, (hr == S_OK && o) ? (void *)*o : NULL); }
+    if (hr != DXGI_ERROR_NOT_FOUND || !o) return hr;
+    if (!adapter_matches(s)) return hr;
     glock();
     int act = g_vd.active;
     LeaveCriticalSection(&g_lock);
@@ -937,15 +973,50 @@ static void vd_registry(const struct vd_state *v, int offered)
     plog("virtual display registry: %ls %ld,%ld %lux%lu %luHz Active=%lu", v->name, v->rect.left, v->rect.top, w, h, v->hz, act);
 }
 
+/* Updates g_def_rect from PLH_DEFAULT_DISPLAY (connector name, e.g. "DP-2", or "auto"). */
+static void update_default_display(const struct plh_cap_output *bo, uint32_t nb, int tx, int ty, int have_t)
+{
+    static char last_logged[64];
+    const char *want = getenv("PLH_DEFAULT_DISPLAY");
+    if (!want || !*want || !_stricmp(want, "auto") || !have_t || !bo || nb == 0) {
+        glock(); g_have_def_rect = 0; LeaveCriticalSection(&g_lock);
+        return;
+    }
+    for (uint32_t j = 0; j < nb; j++) {
+        if (!_stricmp(bo[j].name, want)) {
+            RECT r = { bo[j].x - tx, bo[j].y - ty,
+                       bo[j].x - tx + (LONG)bo[j].width, bo[j].y - ty + (LONG)bo[j].height };
+            glock();
+            g_def_rect = r;
+            g_have_def_rect = 1;
+            LeaveCriticalSection(&g_lock);
+            if (_stricmp(last_logged, bo[j].name) != 0) {
+                snprintf(last_logged, sizeof last_logged, "%s", bo[j].name);
+                plog("default display '%s' -> Windows rect %ld,%ld %ldx%ld",
+                     bo[j].name, (long)r.left, (long)r.top,
+                     (long)(r.right - r.left), (long)(r.bottom - r.top));
+            }
+            return;
+        }
+    }
+    glock(); g_have_def_rect = 0; LeaveCriticalSection(&g_lock);
+}
+
 /* Applies a bridge DISPLAY_STATE snapshot to the placeholder and Wine registry.
  * Never called from the EnumOutputs hook or the bridge reader thread (uses CAP_LIST_OUTPUTS). */
 static void vd_apply_state(const struct plh_display_state *st, struct conn_ref *cr)
 {
     if (!st || !cr || !g_adapter) return;
-    if (!(st->flags & PLH_DS_OFFER)) {
+    const char *want_def = getenv("PLH_DEFAULT_DISPLAY");
+    int need_def = want_def && *want_def && _stricmp(want_def, "auto") != 0;
+    int offer = (st->flags & PLH_DS_OFFER) != 0;
+    if (!offer) {
         glock(); g_vd.active = 0; LeaveCriticalSection(&g_lock);
         vd_registry(NULL, 0);
-        return;
+        if (!need_def) {
+            glock(); g_have_def_rect = 0; LeaveCriticalSection(&g_lock);
+            return;
+        }
     }
     struct win_mons wm;
     memset(&wm, 0, sizeof wm);
@@ -957,15 +1028,19 @@ static void vd_apply_state(const struct plh_display_state *st, struct conn_ref *
     uint32_t nb = 0;
     uint8_t lbuf[sizeof(struct plh_cap_output_list) + 16 * sizeof(struct plh_cap_output)];
     uint32_t ll = 0;
+    const struct plh_cap_output *bo = NULL;
     if (!plh_conn_request(cr->c, PLH_MSG_CAP_LIST_OUTPUTS, NULL, 0, lbuf, sizeof lbuf, &ll, 5000) &&
         ll >= sizeof(struct plh_cap_output_list)) {
         const struct plh_cap_output_list *lst = (const void *)lbuf;
         if (lst->count <= 16 && ll >= sizeof(*lst) + (size_t)lst->count * sizeof(struct plh_cap_output)) {
             nb = lst->count;
+            bo = (const void *)(lbuf + sizeof *lst);
             if (nb > 0 && nwine > 0)
-                have_t = derive_translation_from_rects(wm.r, nwine, (const void *)(lbuf + sizeof *lst), (int)nb, &tx, &ty);
+                have_t = derive_translation_from_rects(wm.r, nwine, bo, (int)nb, &tx, &ty);
         }
     }
+    update_default_display(bo, nb, tx, ty, have_t);
+    if (!offer) return;
     if (!have_t) {
         plog("virtual display: cannot derive the Windows->KWin translation (nwine=%d nb=%u), placeholder not offered", nwine, nb);
         glock(); g_vd.active = 0; LeaveCriticalSection(&g_lock);
