@@ -145,6 +145,21 @@ fi
 # One tray icon: bin/parsec-tray replaces Wine's blank item (read by explorer.exe at its next start).
 "$WINE" reg add 'HKCU\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer' /v NoTrayItemsDisplay /t REG_DWORD /d 1 /f >/dev/null 2>&1 </dev/null || true
 
+# If PLH_DEFAULT_DISPLAY is pinned to a specific connector (not auto), clear Parsec's cached
+# host_output so parsecd defaults to DXGI EnumOutputs(0), which plh_dxgi.c maps to PLH_DEFAULT_DISPLAY.
+if [ -n "${PLH_DEFAULT_DISPLAY:-}" ] && [ "${PLH_DEFAULT_DISPLAY}" != "auto" ]; then
+    python3 -I - "$ROOT_PLH/runtime" <<'PY' 2>/dev/null || true
+import sys
+sys.path.insert(0, sys.argv[1])
+import parsecconfig
+p = parsecconfig.config_json_path()
+if p.exists():
+    _, flat = parsecconfig.read_config(p)
+    if "host_output" in flat:
+        parsecconfig.write_config({}, removals=["host_output"], path=p)
+PY
+fi
+
 # Real monitor names for EnumDisplayDevices (patch 0005)
 NAMES="$("$ROOT_PLH/runtime/monitor-names.py" 2>/dev/null || true)"
 if [ -n "$NAMES" ]; then

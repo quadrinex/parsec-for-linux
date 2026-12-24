@@ -32,6 +32,7 @@ OPTIONS = {
     "PLH_VIRTUAL_DISPLAY": ("Offer a virtual display", "0"),
     "PLH_VIRTUAL_DISPLAY_AUTO": ("Use a virtual display when the screens are off", "0"),
     "PLH_VIRTUAL_DISPLAY_MODE": ("Virtual display resolution", "1920x1080"),
+    "PLH_DEFAULT_DISPLAY": ("Default Parsec display (connector name or auto)", "auto"),
 }
 
 # Options that are not on/off switches: key -> allowed values (first = default). A settings window must offer
@@ -40,7 +41,14 @@ CHOICES = {
     "PLH_INPUT_MOUSE_MODE": ["abs", "auto", "rel"],
     "PLH_INPUT_BACKEND": ["uinput", "ei"],
     "PLH_VIRTUAL_DISPLAY_MODE": ["1920x1080", "2560x1440", "1280x720", "3840x2160"],
+    "PLH_DEFAULT_DISPLAY": ["auto"],
 }
+
+
+def valid_display(text):
+    """True for 'auto' or a safe Linux connector name like 'DP-2', 'HDMI-A-1', 'eDP-1'."""
+    s = str(text).strip()
+    return bool(re.fullmatch(r"[A-Za-z0-9._-]{1,32}", s))
 
 
 def valid_mode(text):
@@ -117,7 +125,9 @@ def write(updates, path=None):
             raise ValueError(f"unsafe setting {k!r}")
         if k == "PLH_VIRTUAL_DISPLAY_MODE" and not valid_mode(v):
             raise ValueError(f"invalid value for {k}: {v!r}")
-        elif k in CHOICES and k != "PLH_VIRTUAL_DISPLAY_MODE" and str(v) not in CHOICES[k]:
+        elif k == "PLH_DEFAULT_DISPLAY" and not valid_display(v):
+            raise ValueError(f"invalid value for {k}: {v!r}")
+        elif k in CHOICES and k not in ("PLH_VIRTUAL_DISPLAY_MODE", "PLH_DEFAULT_DISPLAY") and str(v) not in CHOICES[k]:
             raise ValueError(f"invalid value for {k}: {v!r}")
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.parent / f".{path.name}.lock"
