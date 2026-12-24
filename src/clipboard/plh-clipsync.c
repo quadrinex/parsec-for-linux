@@ -348,6 +348,12 @@ static BOOL bridge_try_connect(void)
     return TRUE;
 }
 
+static int clip_images_enabled(void)
+{
+    const char *v = getenv("PLH_CLIP_IMAGES");
+    return !v || strcmp(v, "0") != 0;
+}
+
 static BOOL apply_remote_clipboard(HWND hwnd, uint32_t fmt, const uint8_t *data, uint32_t size)
 {
     UINT win_fmt = 0;
@@ -375,6 +381,7 @@ static BOOL apply_remote_clipboard(HWND hwnd, uint32_t fmt, const uint8_t *data,
             if (r <= 0) { GlobalFree(g); return FALSE; }
         }
     } else if (fmt == PLH_CLIP_FMT_PNG) {
+        if (!clip_images_enabled()) return FALSE;
         if (!g_cf_png || size < 8u) return FALSE;
         win_fmt = g_cf_png;
         g = GlobalAlloc(GMEM_MOVEABLE, size);
@@ -384,6 +391,7 @@ static BOOL apply_remote_clipboard(HWND hwnd, uint32_t fmt, const uint8_t *data,
         memcpy(dst, data, size);
         GlobalUnlock(g);
     } else if (fmt == PLH_CLIP_FMT_DIB) {
+        if (!clip_images_enabled()) return FALSE;
         if (size < 12u) return FALSE;
         win_fmt = CF_DIB;
         g = GlobalAlloc(GMEM_MOVEABLE, size);
@@ -456,7 +464,7 @@ static void handle_local_clipboard_change(HWND hwnd)
                 GlobalUnlock(h);
             }
         }
-    } else if (g_cf_png && IsClipboardFormatAvailable(g_cf_png)) {
+    } else if (clip_images_enabled() && g_cf_png && IsClipboardFormatAvailable(g_cf_png)) {
         HANDLE h = GetClipboardData(g_cf_png);
         if (h) {
             SIZE_T sz = GlobalSize(h);
@@ -473,7 +481,7 @@ static void handle_local_clipboard_change(HWND hwnd)
                 }
             }
         }
-    } else if (IsClipboardFormatAvailable(CF_DIB)) {
+    } else if (clip_images_enabled() && IsClipboardFormatAvailable(CF_DIB)) {
         HANDLE h = GetClipboardData(CF_DIB);
         if (h) {
             SIZE_T sz = GlobalSize(h);

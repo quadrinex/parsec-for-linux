@@ -528,6 +528,12 @@ static void worker_post_result(uint32_t fmt, uint8_t *buf, uint32_t len)
     }
 }
 
+static int clip_images_enabled(void)
+{
+    const char *v = getenv("PLH_CLIP_IMAGES");
+    return !v || strcmp(v, "0") != 0;
+}
+
 static void worker_do_read(void)
 {
     uint8_t *mime_raw = NULL;
@@ -592,6 +598,9 @@ static void worker_do_read(void)
         free(data);
         return;
     }
+
+    if (!clip_images_enabled())
+        return;
 
     if (has_png) {
         char *argv[] = { "wl-paste", "--type", "image/png", NULL };
@@ -1014,6 +1023,10 @@ static void handle_set(struct plh_client *c, const struct plh_msg_hdr *h, const 
     case PLH_CLIP_FMT_TEXT:
         break;
     case PLH_CLIP_FMT_PNG:
+        if (!clip_images_enabled()) {
+            if (h->seq != 0) plh_reply(c, h, NULL, 0);
+            return;
+        }
         if (ch.size < 8u) {
             if (h->seq != 0)
                 plh_reply_error(c, h, PLH_E_INVAL, "PNG payload too short");
@@ -1021,6 +1034,10 @@ static void handle_set(struct plh_client *c, const struct plh_msg_hdr *h, const 
         }
         break;
     case PLH_CLIP_FMT_DIB:
+        if (!clip_images_enabled()) {
+            if (h->seq != 0) plh_reply(c, h, NULL, 0);
+            return;
+        }
         if (ch.size < 12u) {
             if (h->seq != 0)
                 plh_reply_error(c, h, PLH_E_INVAL, "DIB payload too short");
