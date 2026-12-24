@@ -844,6 +844,25 @@ static int init(void)
     else g_mouse_mode = MOUSE_MODE_ABS;
     g_cursor_visible = 1;
 
+    const char *dp = getenv("PLH_INPUT_DEFAULT_PERMS");
+    if (dp && *dp && strcmp(dp, "all") != 0) {
+        if (!strcmp(dp, "gamepad")) g_input_perms = PLH_IPERM_GAMEPAD;
+        else if (!strcmp(dp, "mouse+kbd")) g_input_perms = PLH_IPERM_KEYBOARD | PLH_IPERM_MOUSE;
+        else if (!strcmp(dp, "keyboard")) g_input_perms = PLH_IPERM_KEYBOARD;
+        else if (!strcmp(dp, "mouse")) g_input_perms = PLH_IPERM_MOUSE;
+        else if (!strcmp(dp, "none")) g_input_perms = 0;
+        else {
+            PLH_WARN(MOD, "unknown PLH_INPUT_DEFAULT_PERMS '%s', using all", dp);
+            g_input_perms = PLH_IPERM_ALL;
+        }
+        PLH_INFO(MOD, "initial input perms '%s' (kbd=%u mouse=%u gamepad=%u)", dp,
+                 (g_input_perms & PLH_IPERM_KEYBOARD) ? 1u : 0u,
+                 (g_input_perms & PLH_IPERM_MOUSE) ? 1u : 0u,
+                 (g_input_perms & PLH_IPERM_GAMEPAD) ? 1u : 0u);
+    } else {
+        g_input_perms = PLH_IPERM_ALL;
+    }
+
     const char *osrc = "none";
     nouts = plh_detect_outputs(outs, MAX_OUTS, &osrc);
     if (nouts > 0) {

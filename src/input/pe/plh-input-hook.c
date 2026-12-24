@@ -383,7 +383,7 @@ int main(int argc, char **argv)
 
     const char *rc_env = getenv("PLH_INPUT_RECENTER");
     const char *mm_env = getenv("PLH_INPUT_MOUSE_MODE");
-    if (rc_env && *rc_env) {
+    if (rc_env && *rc_env && strcmp(rc_env, "auto") != 0) {
         recenter_enabled = strcmp(rc_env, "0") != 0;
     } else if (mm_env && (!strcmp(mm_env, "rel") || !strcmp(mm_env, "auto"))) {
         recenter_enabled = 1;
