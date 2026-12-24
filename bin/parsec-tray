@@ -10,6 +10,7 @@ open Parsec's own UI, toggle live input permissions on plh-bridge, edit both Lin
 incoming guest connections. Needs PySide6.
 """
 import getpass
+import glob
 import os
 import re
 import shutil
@@ -459,6 +460,24 @@ def run_host(*args):
     QProcess.startDetached(HOST, list(args))
 
 
+def detect_connected_displays():
+    """Returns sorted list of connected Linux DRM connector names (e.g. ['DP-2', 'HDMI-A-1'])."""
+    found = []
+    for path in sorted(glob.glob("/sys/class/drm/card*-*/status")):
+        try:
+            if Path(path).read_text(encoding="utf-8", errors="ignore").strip() != "connected":
+                continue
+        except OSError:
+            continue
+        name = Path(path).parent.name
+        m = re.match(r"^card\d+-(.+)$", name)
+        if m:
+            conn = m.group(1)
+            if not conn.startswith("Virtual-plh") and conn not in found:
+                found.append(conn)
+    return found
+
+
 def _style_perm_button(btn, label, active):
     btn.setText(f"{label}: {'ON' if active else 'BLOCKED'}")
     if active:
@@ -876,7 +895,13 @@ class Settings(QDialog):
             choices = getattr(plhconfig, "CHOICES", {}).get(key)
             if choices:
                 c = QComboBox()
-                c.addItems(choices if vals[key] in choices else [vals[key], *choices])
+                items = list(choices)
+                if key == "PLH_DEFAULT_DISPLAY":
+                    for dname in detect_connected_displays():
+                        if dname not in items:
+                            items.append(dname)
+                    c.setEditable(True)
+                c.addItems(items if vals[key] in items else [vals[key], *items])
                 c.setCurrentText(vals[key])
                 row = QHBoxLayout()
                 row.addWidget(QLabel(label))
