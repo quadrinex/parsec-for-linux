@@ -429,14 +429,34 @@ static void release_all(struct icli *s, int force)
 
 static uint32_t g_input_perms = PLH_IPERM_ALL;
 
-static void neutral_pads_all(void)
+static uint32_t plugged_pads_mask(void)
 {
+    uint32_t mask = 0;
     for (struct icli *s = clients; s; s = s->next) {
         for (uint32_t i = 0; i < 4; i++) {
-            if (s->pads[i])
-                plh_pad_update(s->pads[i], 0, 0, 0, 0, 0, 0, 0);
+            if (s->pads[i]) mask |= (1u << i);
         }
     }
+    return mask;
+}
+
+static void neutral_pad_slot_all(uint32_t idx)
+{
+    if (idx >= 4) return;
+    for (struct icli *s = clients; s; s = s->next) {
+        if (s->pads[idx])
+            plh_pad_update(s->pads[idx], 0, 0, 0, 0, 0, 0, 0);
+    }
+}
+
+static int pad_slot_allowed_mask(uint32_t mask, uint32_t idx)
+{
+    return idx < 4 && ((mask & PLH_IPERM_GAMEPAD) != 0) && ((mask & PLH_IPERM_PAD(idx)) != 0);
+}
+
+static int pad_slot_allowed(uint32_t idx)
+{
+    return pad_slot_allowed_mask(g_input_perms, idx);
 }
 
 static void close_pad_slot(struct icli *s, uint32_t idx)
@@ -612,7 +632,7 @@ static int apply(struct icli *s, const struct plh_input_ev *e)
 static void handle(struct plh_client *c, const struct plh_msg_hdr *h, const void *p)
 {
     if (h->type == PLH_MSG_INPUT_GET_PERMS) {
-        struct plh_input_perms r = { g_input_perms, 0 };
+        struct plh_input_perms r = { g_input_perms, plugged_pads_mask() };
         if (h->seq) plh_reply(c, h, &r, sizeof r);
         return;
     }
@@ -627,23 +647,37 @@ static void handle(struct plh_client *c, const struct plh_msg_hdr *h, const void
             return;
         }
         uint32_t old = g_input_perms;
-        g_input_perms = pr->mask & PLH_IPERM_ALL;
+        uint32_t next;
+        if (pr->mask & PLH_IPERM_F_PAD_MASK) {
+            next = pr->mask & PLH_IPERM_ALL;
+        } else {
+            uint32_t pads = g_input_perms & PLH_IPERM_PADS_ALL;
+            if ((pr->mask & PLH_IPERM_GAMEPAD) && pads == 0)
+                pads = PLH_IPERM_PADS_ALL;
+            next = (pr->mask & (PLH_IPERM_KEYBOARD | PLH_IPERM_MOUSE | PLH_IPERM_GAMEPAD)) | pads;
+        }
+        g_input_perms = next;
         if ((old & PLH_IPERM_KEYBOARD) && !(g_input_perms & PLH_IPERM_KEYBOARD)) {
             for (struct icli *cs = clients; cs; cs = cs->next) release_keys_all(cs, 0);
         }
         if ((old & PLH_IPERM_MOUSE) && !(g_input_perms & PLH_IPERM_MOUSE)) {
             for (struct icli *cs = clients; cs; cs = cs->next) release_btns_all(cs, 0);
         }
-        if ((old & PLH_IPERM_GAMEPAD) && !(g_input_perms & PLH_IPERM_GAMEPAD)) {
-            neutral_pads_all();
+        for (uint32_t i = 0; i < 4; i++) {
+            if (pad_slot_allowed_mask(old, i) && !pad_slot_allowed(i))
+                neutral_pad_slot_all(i);
         }
         if (old != g_input_perms) {
-            PLH_INFO(MOD, "input perms -> kbd=%u mouse=%u gamepad=%u",
+            PLH_INFO(MOD, "input perms -> kbd=%u mouse=%u gamepad=%u pads=%u%u%u%u",
                      (g_input_perms & PLH_IPERM_KEYBOARD) ? 1u : 0u,
                      (g_input_perms & PLH_IPERM_MOUSE) ? 1u : 0u,
-                     (g_input_perms & PLH_IPERM_GAMEPAD) ? 1u : 0u);
+                     (g_input_perms & PLH_IPERM_GAMEPAD) ? 1u : 0u,
+                     (g_input_perms & PLH_IPERM_PAD(0)) ? 1u : 0u,
+                     (g_input_perms & PLH_IPERM_PAD(1)) ? 1u : 0u,
+                     (g_input_perms & PLH_IPERM_PAD(2)) ? 1u : 0u,
+                     (g_input_perms & PLH_IPERM_PAD(3)) ? 1u : 0u);
         }
-        struct plh_input_perms r = { g_input_perms, 0 };
+        struct plh_input_perms r = { g_input_perms, plugged_pads_mask() };
         if (h->seq) plh_reply(c, h, &r, sizeof r);
         return;
     }
@@ -760,7 +794,7 @@ static void handle(struct plh_client *c, const struct plh_msg_hdr *h, const void
         const struct plh_input_gamepad *g = p;
         if (h->size < sizeof *g || g->index >= 4) { if (h->seq) plh_reply_error(c, h, PLH_E_PROTO, "size"); return; }
         if (!g->connected) { close_pad_slot(s, g->index); }
-        else if (!(g_input_perms & PLH_IPERM_GAMEPAD)) {
+        else if (!pad_slot_allowed(g->index)) {
             if (s->pads[g->index])
                 plh_pad_update(s->pads[g->index], 0, 0, 0, 0, 0, 0, 0);
             if (h->seq) { struct plh_input_status st = { PLH_OK, 0 }; plh_reply(c, h, &st, sizeof st); }
@@ -846,19 +880,23 @@ static int init(void)
 
     const char *dp = getenv("PLH_INPUT_DEFAULT_PERMS");
     if (dp && *dp && strcmp(dp, "all") != 0) {
-        if (!strcmp(dp, "gamepad")) g_input_perms = PLH_IPERM_GAMEPAD;
-        else if (!strcmp(dp, "mouse+kbd")) g_input_perms = PLH_IPERM_KEYBOARD | PLH_IPERM_MOUSE;
-        else if (!strcmp(dp, "keyboard")) g_input_perms = PLH_IPERM_KEYBOARD;
-        else if (!strcmp(dp, "mouse")) g_input_perms = PLH_IPERM_MOUSE;
+        if (!strcmp(dp, "gamepad")) g_input_perms = PLH_IPERM_GAMEPAD | PLH_IPERM_PADS_ALL;
+        else if (!strcmp(dp, "mouse+kbd")) g_input_perms = PLH_IPERM_KEYBOARD | PLH_IPERM_MOUSE | PLH_IPERM_PADS_ALL;
+        else if (!strcmp(dp, "keyboard")) g_input_perms = PLH_IPERM_KEYBOARD | PLH_IPERM_PADS_ALL;
+        else if (!strcmp(dp, "mouse")) g_input_perms = PLH_IPERM_MOUSE | PLH_IPERM_PADS_ALL;
         else if (!strcmp(dp, "none")) g_input_perms = 0;
         else {
             PLH_WARN(MOD, "unknown PLH_INPUT_DEFAULT_PERMS '%s', using all", dp);
             g_input_perms = PLH_IPERM_ALL;
         }
-        PLH_INFO(MOD, "initial input perms '%s' (kbd=%u mouse=%u gamepad=%u)", dp,
+        PLH_INFO(MOD, "initial input perms '%s' (kbd=%u mouse=%u gamepad=%u pads=%u%u%u%u)", dp,
                  (g_input_perms & PLH_IPERM_KEYBOARD) ? 1u : 0u,
                  (g_input_perms & PLH_IPERM_MOUSE) ? 1u : 0u,
-                 (g_input_perms & PLH_IPERM_GAMEPAD) ? 1u : 0u);
+                 (g_input_perms & PLH_IPERM_GAMEPAD) ? 1u : 0u,
+                 (g_input_perms & PLH_IPERM_PAD(0)) ? 1u : 0u,
+                 (g_input_perms & PLH_IPERM_PAD(1)) ? 1u : 0u,
+                 (g_input_perms & PLH_IPERM_PAD(2)) ? 1u : 0u,
+                 (g_input_perms & PLH_IPERM_PAD(3)) ? 1u : 0u);
     } else {
         g_input_perms = PLH_IPERM_ALL;
     }
