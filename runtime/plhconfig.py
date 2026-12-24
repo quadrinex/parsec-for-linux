@@ -19,29 +19,58 @@ RUNTIME = ROOT / "runtime"
 
 # key -> (label, default). Defaults are those of runtime/run-parsec.sh when the key is absent.
 OPTIONS = {
-    "PLH_ENABLE_AMF": ("Hardware video encoding (AMF API over VA-API)", "1"),
+    "PLH_CAPTURE_BACKEND": ("Capture backend", "auto"),
+    "PLH_DEFAULT_DISPLAY": ("Default Parsec display (connector name or auto)", "auto"),
     "PLH_CAP_DMABUF": ("Zero-copy DMA-BUF capture to encoder", "1"),
-    "PLH_ENABLE_INPUT": ("Remote keyboard and mouse", "1"),
-    "PLH_INPUT_MOUSE_MODE": ("Remote mouse mode (abs / auto FPS / rel)", "abs"),
-    "PLH_INPUT_BACKEND": ("Linux input injection backend", "uinput"),
-    "PLH_ENABLE_GAMEPAD": ("Remote gamepads (with rumble)", "1"),
-    "PLH_ENABLE_CLIPBOARD": ("Clipboard sharing (text and images)", "1"),
-    "PLH_CLIP_LEGACY": ("Legacy file-polling clipboard mode", "0"),
-    "PLH_BRIDGE_PREFER_UNIX": ("Prefer Win32 AF_UNIX bridge transport (experimental)", "0"),
-    "PLH_BRIDGE_VERBOSE": ("Verbose bridge log (for bug reports)", "0"),
     "PLH_VIRTUAL_DISPLAY": ("Offer a virtual display", "0"),
     "PLH_VIRTUAL_DISPLAY_AUTO": ("Use a virtual display when the screens are off", "0"),
     "PLH_VIRTUAL_DISPLAY_MODE": ("Virtual display resolution", "1920x1080"),
-    "PLH_DEFAULT_DISPLAY": ("Default Parsec display (connector name or auto)", "auto"),
+    "PLH_VIRTUAL_DISPLAY_HZ": ("Virtual display refresh rate (Hz)", "60"),
+    "PLH_ENABLE_AMF": ("Hardware video encoding (AMF API over VA-API)", "1"),
+    "PLH_ENC_BACKEND": ("Encoder backend", "auto"),
+    "PLH_ENC_DEVICE": ("GPU render node for encoding", "/dev/dri/renderD128"),
+    "PLH_AMF_DIRECT_CAPTURE": ("Direct capture-to-encoder handoff (skip Wine SHM copy)", "1"),
+    "PLH_AUDIO_SINK": ("Audio output sink captured by Parsec (auto or PipeWire sink)", "auto"),
+    "PLH_ENABLE_INPUT": ("Remote keyboard and mouse", "1"),
+    "PLH_INPUT_BACKEND": ("Linux input injection backend", "uinput"),
+    "PLH_INPUT_MOUSE_MODE": ("Remote mouse mode (abs / auto FPS / rel)", "abs"),
+    "PLH_INPUT_RECENTER": ("FPS edge recentering in relative mouse mode", "auto"),
+    "PLH_INPUT_DEFAULT_PERMS": ("Default guest input permissions on host start", "all"),
+    "PLH_ENABLE_GAMEPAD": ("Remote gamepads (with rumble)", "1"),
+    "PLH_ENABLE_CLIPBOARD": ("Clipboard sharing", "1"),
+    "PLH_CLIP_IMAGES": ("Share clipboard images (PNG / DIB)", "1"),
+    "PLH_CLIP_LEGACY": ("Legacy file-polling clipboard mode", "0"),
+    "PLH_APPROVE_AUTO_OPEN": ("Auto-open Parsec UI on incoming connection request", "0"),
+    "PLH_NOTIFY_CONNECT": ("Desktop notifications on client connect / disconnect", "1"),
+    "PLH_APPROVE_HOTKEY": ("Parsec hotkey for Approve connection", "ctrl+f1"),
+    "PLH_KICK_HOTKEY": ("Parsec hotkey for Kick all guests", "ctrl+f3"),
+    "PLH_SHOW_WINDOW": ("Show Parsec window on startup (do not auto-hide)", "0"),
+    "PLH_WINE_FLAVOR": ("Wine runtime flavor", "plh"),
+    "PLH_BRIDGE_PREFER_UNIX": ("Prefer Win32 AF_UNIX bridge transport (experimental)", "0"),
+    "PLH_BRIDGE_PORT": ("Bridge TCP port (0 = ephemeral)", "0"),
+    "PLH_BRIDGE_VERBOSE": ("Verbose bridge log (for bug reports)", "0"),
+    "PLH_DXGI_DIAG": ("Verbose DXGI proxy diagnostic log", "0"),
+    "PLH_D3D_TRACE": ("D3D11 frame trace logging", "0"),
 }
 
 # Options that are not on/off switches: key -> allowed values (first = default). A settings window must offer
-# these as a choice, not as a checkbox; see valid_mode() for the accepted free-form syntax.
+# these as a choice, not as a checkbox; see valid_*() for keys that also accept validated free-form values.
 CHOICES = {
-    "PLH_INPUT_MOUSE_MODE": ["abs", "auto", "rel"],
-    "PLH_INPUT_BACKEND": ["uinput", "ei"],
-    "PLH_VIRTUAL_DISPLAY_MODE": ["1920x1080", "2560x1440", "1280x720", "3840x2160"],
+    "PLH_CAPTURE_BACKEND": ["auto", "kwin", "portal", "x11"],
     "PLH_DEFAULT_DISPLAY": ["auto"],
+    "PLH_VIRTUAL_DISPLAY_MODE": ["1920x1080", "2560x1440", "1280x720", "3840x2160"],
+    "PLH_VIRTUAL_DISPLAY_HZ": ["60", "120", "144", "165", "240"],
+    "PLH_ENC_BACKEND": ["auto", "vaapi", "nvenc", "software"],
+    "PLH_ENC_DEVICE": ["/dev/dri/renderD128", "auto"],
+    "PLH_AUDIO_SINK": ["auto"],
+    "PLH_INPUT_BACKEND": ["uinput", "ei"],
+    "PLH_INPUT_MOUSE_MODE": ["abs", "auto", "rel"],
+    "PLH_INPUT_RECENTER": ["auto", "1", "0"],
+    "PLH_INPUT_DEFAULT_PERMS": ["all", "gamepad", "mouse+kbd", "keyboard", "mouse", "none"],
+    "PLH_APPROVE_HOTKEY": ["ctrl+f1", "ctrl+f2", "alt+f1"],
+    "PLH_KICK_HOTKEY": ["ctrl+f3", "ctrl+f4", "alt+f3"],
+    "PLH_WINE_FLAVOR": ["plh", "staging"],
+    "PLH_BRIDGE_PORT": ["0"],
 }
 
 
@@ -51,6 +80,39 @@ def valid_display(text):
     return bool(re.fullmatch(r"[A-Za-z0-9._-]{1,32}", s))
 
 
+def valid_hz(text):
+    """True for an integer refresh rate in 24..240."""
+    s = str(text).strip()
+    return s.isdigit() and 24 <= int(s) <= 240
+
+
+def valid_render_device(text):
+    """True for 'auto' or '/dev/dri/renderD<N>'."""
+    s = str(text).strip()
+    return s == "auto" or bool(re.fullmatch(r"/dev/dri/renderD[0-9]{1,4}", s))
+
+
+def valid_audio_sink(text):
+    """True for 'auto' or a safe PipeWire/PulseAudio sink name."""
+    s = str(text).strip()
+    return bool(re.fullmatch(r"[A-Za-z0-9._:@/-]{1,128}", s))
+
+
+def valid_hotkey(text):
+    """True for a winctl hotkey spec like 'ctrl+f1', 'alt+shift+f3'."""
+    s = str(text).strip().lower()
+    return bool(re.fullmatch(r"[a-z0-9]+(\+[a-z0-9]+){0,3}", s)) and len(s) <= 32
+
+
+def valid_port(text):
+    """True for '0' (ephemeral) or an unprivileged TCP port 1024..65535."""
+    s = str(text).strip()
+    if not s.isdigit():
+        return False
+    n = int(s)
+    return n == 0 or (1024 <= n <= 65535)
+
+
 def valid_mode(text):
     """True for 'WIDTHxHEIGHT' with even sizes within the encoder limits (320..4096 wide, 200..2304 high)."""
     m = re.fullmatch(r"(\d{3,4})x(\d{3,4})", str(text))
@@ -58,6 +120,27 @@ def valid_mode(text):
         return False
     w, h = int(m.group(1)), int(m.group(2))
     return 320 <= w <= 4096 and 200 <= h <= 2304 and w % 2 == 0 and h % 2 == 0
+
+
+_FREEFORM_VALIDATORS = {
+    "PLH_VIRTUAL_DISPLAY_MODE": valid_mode,
+    "PLH_VIRTUAL_DISPLAY_HZ": valid_hz,
+    "PLH_DEFAULT_DISPLAY": valid_display,
+    "PLH_ENC_DEVICE": valid_render_device,
+    "PLH_AUDIO_SINK": valid_audio_sink,
+    "PLH_APPROVE_HOTKEY": valid_hotkey,
+    "PLH_KICK_HOTKEY": valid_hotkey,
+    "PLH_BRIDGE_PORT": valid_port,
+}
+
+
+def is_valid_value(key, val):
+    """True if val is accepted for key (either in CHOICES or passing its freeform validator)."""
+    if key in _FREEFORM_VALIDATORS:
+        return bool(_FREEFORM_VALIDATORS[key](val))
+    if key in CHOICES:
+        return str(val) in CHOICES[key]
+    return str(val) in ("0", "1")
 
 
 _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -123,11 +206,10 @@ def write(updates, path=None):
     for k, v in updates.items():
         if not isinstance(k, str) or not _KEY_RE.fullmatch(k) or _UNSAFE_VAL_RE.search(str(v)):
             raise ValueError(f"unsafe setting {k!r}")
-        if k == "PLH_VIRTUAL_DISPLAY_MODE" and not valid_mode(v):
-            raise ValueError(f"invalid value for {k}: {v!r}")
-        elif k == "PLH_DEFAULT_DISPLAY" and not valid_display(v):
-            raise ValueError(f"invalid value for {k}: {v!r}")
-        elif k in CHOICES and k not in ("PLH_VIRTUAL_DISPLAY_MODE", "PLH_DEFAULT_DISPLAY") and str(v) not in CHOICES[k]:
+        if k in _FREEFORM_VALIDATORS:
+            if not _FREEFORM_VALIDATORS[k](v):
+                raise ValueError(f"invalid value for {k}: {v!r}")
+        elif k in CHOICES and str(v) not in CHOICES[k]:
             raise ValueError(f"invalid value for {k}: {v!r}")
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.parent / f".{path.name}.lock"

@@ -160,6 +160,12 @@ if p.exists():
 PY
 fi
 
+# Optional PipeWire / PulseAudio sink override for Wine WASAPI loopback capture.
+if [ -n "${PLH_AUDIO_SINK:-}" ] && [ "${PLH_AUDIO_SINK}" != "auto" ]; then
+    export PULSE_SINK="$PLH_AUDIO_SINK"
+    export PULSE_SOURCE="${PLH_AUDIO_SINK}.monitor"
+fi
+
 # Real monitor names for EnumDisplayDevices (patch 0005)
 NAMES="$("$ROOT_PLH/runtime/monitor-names.py" 2>/dev/null || true)"
 if [ -n "$NAMES" ]; then
