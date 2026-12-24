@@ -160,6 +160,15 @@ if p.exists():
 PY
 fi
 
+# Optional PipeWire automatic audio isolation sink (excludes Discord/mic from Parsec stream).
+if [ "${PLH_AUDIO_ISOLATE:-0}" = 1 ]; then
+    "$ROOT_PLH/runtime/audio-isolate.sh" setup >/dev/null 2>&1 || true
+    if [ -z "${PLH_AUDIO_SINK:-}" ] || [ "${PLH_AUDIO_SINK}" = "auto" ]; then
+        export PULSE_SINK="plh_parsec_stream"
+        export PULSE_SOURCE="plh_parsec_stream.monitor"
+    fi
+fi
+
 # Optional PipeWire / PulseAudio sink override for Wine WASAPI loopback capture.
 if [ -n "${PLH_AUDIO_SINK:-}" ] && [ "${PLH_AUDIO_SINK}" != "auto" ]; then
     export PULSE_SINK="$PLH_AUDIO_SINK"
