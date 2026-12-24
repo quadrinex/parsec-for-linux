@@ -91,8 +91,8 @@ vals = w.values()
 ch = m.plhconfig.CHOICES
 assert set(vals) == set(m.plhconfig.OPTIONS)
 for k, v in vals.items():
-    if k in ch:   # fixed-choice setting (e.g. a resolution): in the list and valid
-        assert v in ch[k], (k, v, ch[k])
+    if k in ch:   # fixed-choice or validated freeform setting (e.g. resolution, display connector, audio sink)
+        assert v in ch[k] or m.plhconfig.is_valid_value(k, v), (k, v, ch[k])
         if k == "PLH_VIRTUAL_DISPLAY_MODE":
             assert m.plhconfig.valid_mode(v), v
     else:

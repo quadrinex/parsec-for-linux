@@ -14,6 +14,7 @@ import glob
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -478,6 +479,53 @@ def detect_connected_displays():
     return found
 
 
+def detect_render_devices():
+    """Returns sorted list of DRI render nodes (e.g. ['/dev/dri/renderD128'])."""
+    return sorted(glob.glob("/dev/dri/renderD*"))
+
+
+def detect_audio_sinks():
+    """Returns list of available PipeWire/PulseAudio sink names via pactl (best effort)."""
+    pactl = shutil.which("pactl")
+    if not pactl:
+        return []
+    try:
+        r = subprocess.run([pactl, "list", "short", "sinks"], capture_output=True, text=True, timeout=1.5)
+        if r.returncode != 0:
+            return []
+        out = []
+        for line in r.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] not in out:
+                out.append(parts[1])
+        return out
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+LINUX_HOST_GROUPS = [
+    ("Capture & Display", [
+        "PLH_CAPTURE_BACKEND", "PLH_DEFAULT_DISPLAY", "PLH_CAP_DMABUF",
+        "PLH_VIRTUAL_DISPLAY", "PLH_VIRTUAL_DISPLAY_AUTO", "PLH_VIRTUAL_DISPLAY_MODE", "PLH_VIRTUAL_DISPLAY_HZ",
+    ]),
+    ("Video & Audio", [
+        "PLH_ENABLE_AMF", "PLH_ENC_BACKEND", "PLH_ENC_DEVICE", "PLH_AMF_DIRECT_CAPTURE", "PLH_AUDIO_SINK",
+    ]),
+    ("Input & Gamepad", [
+        "PLH_ENABLE_INPUT", "PLH_INPUT_BACKEND", "PLH_INPUT_MOUSE_MODE",
+        "PLH_INPUT_RECENTER", "PLH_INPUT_DEFAULT_PERMS", "PLH_ENABLE_GAMEPAD",
+    ]),
+    ("Clipboard, Approval & Notifications", [
+        "PLH_ENABLE_CLIPBOARD", "PLH_CLIP_IMAGES", "PLH_CLIP_LEGACY",
+        "PLH_APPROVE_AUTO_OPEN", "PLH_NOTIFY_CONNECT", "PLH_APPROVE_HOTKEY", "PLH_KICK_HOTKEY",
+    ]),
+    ("Runtime, Transport & Diagnostics", [
+        "PLH_SHOW_WINDOW", "PLH_WINE_FLAVOR", "PLH_BRIDGE_PREFER_UNIX",
+        "PLH_BRIDGE_PORT", "PLH_BRIDGE_VERBOSE", "PLH_DXGI_DIAG", "PLH_D3D_TRACE",
+    ]),
+]
+
+
 def _style_perm_button(btn, label, active):
     btn.setText(f"{label}: {'ON' if active else 'BLOCKED'}")
     if active:
@@ -887,32 +935,56 @@ class Settings(QDialog):
         inner = QWidget()
         v = QVBoxLayout(inner)
 
-        box = QGroupBox("Linux Bridge & Host Features (applied when the host restarts)")
-        bv = QVBoxLayout(box)
         self.checks = {}
         vals = plhconfig.effective()
-        for key, (label, _d) in plhconfig.OPTIONS.items():
-            choices = getattr(plhconfig, "CHOICES", {}).get(key)
-            if choices:
-                c = QComboBox()
-                items = list(choices)
-                if key == "PLH_DEFAULT_DISPLAY":
-                    for dname in detect_connected_displays():
-                        if dname not in items:
-                            items.append(dname)
-                    c.setEditable(True)
-                c.addItems(items if vals[key] in items else [vals[key], *items])
-                c.setCurrentText(vals[key])
-                row = QHBoxLayout()
-                row.addWidget(QLabel(label))
-                row.addWidget(c)
-                bv.addLayout(row)
-            else:
-                c = QCheckBox(label)
-                c.setChecked(vals[key] == "1")
-                bv.addWidget(c)
-            self.checks[key] = c
-        v.addWidget(box)
+        choices_map = getattr(plhconfig, "CHOICES", {})
+        editable_keys = {
+            "PLH_DEFAULT_DISPLAY", "PLH_VIRTUAL_DISPLAY_MODE", "PLH_VIRTUAL_DISPLAY_HZ",
+            "PLH_ENC_DEVICE", "PLH_AUDIO_SINK", "PLH_APPROVE_HOTKEY", "PLH_KICK_HOTKEY", "PLH_BRIDGE_PORT",
+        }
+        dynamic_sources = {
+            "PLH_DEFAULT_DISPLAY": detect_connected_displays,
+            "PLH_ENC_DEVICE": detect_render_devices,
+            "PLH_AUDIO_SINK": detect_audio_sinks,
+        }
+
+        placed = set()
+        groups = list(LINUX_HOST_GROUPS)
+        extra = [k for k in plhconfig.OPTIONS if not any(k in ks for _t, ks in groups)]
+        if extra:
+            groups.append(("Other", extra))
+
+        for title, keys in groups:
+            box = QGroupBox(f"{title} (applied on host restart)")
+            bv = QVBoxLayout(box)
+            for key in keys:
+                if key not in plhconfig.OPTIONS or key in placed:
+                    continue
+                placed.add(key)
+                label, _d = plhconfig.OPTIONS[key]
+                choices = choices_map.get(key)
+                if choices:
+                    c = QComboBox()
+                    items = list(choices)
+                    if key in dynamic_sources:
+                        for dname in dynamic_sources[key]():
+                            if dname not in items:
+                                items.append(dname)
+                    if key in editable_keys:
+                        c.setEditable(True)
+                    c.addItems(items if vals[key] in items else [vals[key], *items])
+                    c.setCurrentText(vals[key])
+                    row = QHBoxLayout()
+                    row.addWidget(QLabel(label))
+                    row.addWidget(c)
+                    bv.addLayout(row)
+                else:
+                    c = QCheckBox(label)
+                    c.setChecked(vals[key] == "1")
+                    bv.addWidget(c)
+                self.checks[key] = c
+            v.addWidget(box)
+
         v.addStretch(1)
         scroll.setWidget(inner)
         lay.addWidget(scroll, 1)
@@ -1328,6 +1400,8 @@ class Tray:
                 self.known_peers[peer] = (ts, "requested")
                 self._apply_state()
                 self.notifier.notify(peer)
+                if plhconfig.effective().get("PLH_APPROVE_AUTO_OPEN", "0") == "1":
+                    run_host("open")
             elif kind == "connected" and peer:
                 self.connected_peers[peer] = ts or "now"
                 self.known_peers[peer] = (ts, "connected")
@@ -1362,8 +1436,9 @@ class Tray:
         state = overall(comp, client, enabled, pending=bool(self.pending_peer))
         if state != "unknown":
             if not self.first and client != self.client:
-                self.tray.showMessage("Parsec", "A client connected." if client else "The client disconnected.",
-                                      QSystemTrayIcon.Information, 4000)
+                if enabled.get("PLH_NOTIFY_CONNECT", "1") == "1":
+                    self.tray.showMessage("Parsec", "A client connected." if client else "The client disconnected.",
+                                          QSystemTrayIcon.Information, 4000)
             self.first = False
             self.client = client
             if not client:
