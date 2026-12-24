@@ -10,6 +10,7 @@ and exits. The tray only reads the host state through `parsec-linux-host status`
 import getpass
 import os
 import re
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -19,7 +20,7 @@ sys.path.insert(0, str(ROOT / "runtime"))
 import plhconfig  # noqa: E402
 
 try:
-    from PySide6.QtCore import QObject, QPointF, QProcess, QTimer, Qt, QUrl, SLOT, Signal, Slot
+    from PySide6.QtCore import QObject, QPointF, QProcess, QTimer, Qt, QUrl, Signal
     from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
     from PySide6.QtNetwork import QLocalServer, QLocalSocket
     from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFormLayout, QGroupBox, QHBoxLayout,
@@ -27,12 +28,6 @@ try:
 except ImportError:
     sys.stderr.write("parsec-tray needs PySide6 (pacman -S pyside6). The host works without it.\n")
     sys.exit(1)
-
-try:
-    from PySide6.QtDBus import QDBusConnection, QDBusInterface, QDBusMessage
-    HAVE_DBUS = True
-except ImportError:
-    HAVE_DBUS = False
 
 HOST = str(ROOT / "bin" / "parsec-linux-host")
 ICON_NAME = "parsec-for-linux"
@@ -169,82 +164,80 @@ class ParsecLogTailer:
 
 
 class ApprovalNotifier(QObject):
-    """Interactive desktop notification (org.freedesktop.Notifications) with Qt fallback."""
+    """Interactive desktop notification via notify-send --action (with non-blocking Qt fallback)."""
 
     action_triggered = Signal(str)  # "approve", "open", or "ignore"
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._iface = None
+        self._notify_send = shutil.which("notify-send")
+        self._gdbus = shutil.which("gdbus")
+        self._proc = None
         self._notif_id = 0
+        self._buf = ""
+        self._peer = ""
         self._dialog = None
-        if HAVE_DBUS:
-            try:
-                bus = QDBusConnection.sessionBus()
-                if bus.isConnected():
-                    iface = QDBusInterface(
-                        "org.freedesktop.Notifications",
-                        "/org/freedesktop/Notifications",
-                        "org.freedesktop.Notifications",
-                        bus,
-                    )
-                    if iface.isValid():
-                        self._iface = iface
-                        bus.connect(
-                            "org.freedesktop.Notifications",
-                            "/org/freedesktop/Notifications",
-                            "org.freedesktop.Notifications",
-                            "ActionInvoked",
-                            self,
-                            SLOT("_on_action(uint,QString)"),
-                        )
-                        bus.connect(
-                            "org.freedesktop.Notifications",
-                            "/org/freedesktop/Notifications",
-                            "org.freedesktop.Notifications",
-                            "NotificationClosed",
-                            self,
-                            SLOT("_on_closed(uint,uint)"),
-                        )
-            except Exception as e:
-                sys.stderr.write(f"parsec-tray: D-Bus notifications unavailable: {e}\n")
-                self._iface = None
 
-    @Slot("uint", str)
-    def _on_action(self, nid, key):
-        if nid == self._notif_id and self._notif_id != 0:
-            self._notif_id = 0
-            self.action_triggered.emit(str(key))
-
-    @Slot("uint", "uint")
-    def _on_closed(self, nid, _reason):
-        if nid == self._notif_id:
-            self._notif_id = 0
-
-    def notify(self, peer):
-        """Shows an interactive approval prompt for `peer`. Returns True if D-Bus handled it."""
-        if self._iface is not None and self._iface.isValid():
-            actions = ["approve", "Approve", "open", "Open Parsec", "ignore", "Ignore"]
-            hints = {"category": "im.received", "desktop-entry": ICON_NAME}
-            reply = self._iface.call(
-                "Notify",
-                "Parsec",
-                int(self._notif_id),
-                ICON_NAME,
-                "Parsec — Connection request",
-                f"{peer} is trying to connect to your computer.",
-                actions,
-                hints,
-                30000,
+    def _close_dbus_id(self, nid):
+        if nid and self._gdbus:
+            QProcess.startDetached(
+                self._gdbus,
+                [
+                    "call", "--session",
+                    "--dest", "org.freedesktop.Notifications",
+                    "--object-path", "/org/freedesktop/Notifications",
+                    "--method", "org.freedesktop.Notifications.CloseNotification",
+                    str(nid),
+                ],
             )
-            if reply.type() == QDBusMessage.ReplyMessage and reply.arguments():
-                try:
-                    self._notif_id = int(reply.arguments()[0])
-                    return True
-                except (TypeError, ValueError):
-                    pass
-        # Fallback: non-blocking Qt dialog when D-Bus notifications are unavailable.
-        self.close()
+
+    def _on_stdout(self, proc):
+        if proc is not self._proc:
+            return
+        self._buf += bytes(proc.readAllStandardOutput()).decode("utf-8", errors="replace")
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            tok = line.strip()
+            if not tok:
+                continue
+            if self._notif_id == 0 and tok.isdigit():
+                self._notif_id = int(tok)
+            elif tok in ("approve", "open", "ignore"):
+                self._notif_id = 0
+                self.action_triggered.emit(tok)
+
+    def _on_finished(self, proc, exit_code, _exit_status):
+        if proc is not self._proc:
+            proc.deleteLater()
+            return
+        self._on_stdout(proc)
+        rest = self._buf.strip()
+        if rest in ("approve", "open", "ignore"):
+            self._notif_id = 0
+            self.action_triggered.emit(rest)
+        self._proc = None
+        self._notif_id = 0
+        self._buf = ""
+        proc.deleteLater()
+        if exit_code != 0 and self._peer:
+            self._show_fallback_dialog(self._peer)
+
+    def _on_error(self, proc, _err):
+        if proc is not self._proc:
+            proc.deleteLater()
+            return
+        self._proc = None
+        self._notif_id = 0
+        self._buf = ""
+        proc.deleteLater()
+        if self._peer:
+            self._show_fallback_dialog(self._peer)
+
+    def _show_fallback_dialog(self, peer):
+        if self._dialog is not None:
+            dlg = self._dialog
+            self._dialog = None
+            dlg.close()
         box = QMessageBox()
         box.setWindowTitle("Parsec — Connection request")
         box.setIcon(QMessageBox.Question)
@@ -269,12 +262,52 @@ class ApprovalNotifier(QObject):
         box.show()
         box.raise_()
         box.activateWindow()
+
+    def notify(self, peer):
+        """Shows an interactive approval prompt for `peer`. Returns True if notify-send was started."""
+        self.close()
+        self._peer = peer
+        if self._notify_send:
+            proc = QProcess(self)
+            self._proc = proc
+            self._notif_id = 0
+            self._buf = ""
+            proc.readyReadStandardOutput.connect(lambda p=proc: self._on_stdout(p))
+            proc.finished.connect(lambda code, st, p=proc: self._on_finished(p, code, st))
+            proc.errorOccurred.connect(lambda err, p=proc: self._on_error(p, err))
+            args = [
+                "-p",
+                "-u", "critical",
+                "-a", "Parsec",
+                "-i", ICON_NAME,
+                "-c", "im.received",
+                "-t", "30000",
+                "-h", f"string:desktop-entry:{ICON_NAME}",
+                "-A", "approve=Approve",
+                "-A", "open=Open Parsec",
+                "-A", "ignore=Ignore",
+                "Parsec — Connection request",
+                f"{peer} is trying to connect to your computer.",
+            ]
+            proc.start(self._notify_send, args)
+            return True
+        self._show_fallback_dialog(peer)
         return False
 
     def close(self):
-        if self._notif_id and self._iface is not None and self._iface.isValid():
-            self._iface.call("CloseNotification", int(self._notif_id))
-            self._notif_id = 0
+        self._peer = ""
+        nid = self._notif_id
+        self._notif_id = 0
+        self._buf = ""
+        if nid:
+            self._close_dbus_id(nid)
+        if self._proc is not None:
+            proc = self._proc
+            self._proc = None
+            proc.terminate()
+            if not proc.waitForFinished(300):
+                proc.kill()
+            proc.deleteLater()
         if self._dialog is not None:
             dlg = self._dialog
             self._dialog = None
