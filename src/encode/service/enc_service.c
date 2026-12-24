@@ -426,6 +426,14 @@ static void do_caps(struct plh_client *c, const struct plh_msg_hdr *h)
     plh_reply(c, h, &r, sizeof r);
 }
 
+static const char *enc_configured_backend(void)
+{
+    const char *b = getenv("PLH_ENC_BACKEND");
+    if (!b || !b[0] || strcmp(b, "auto") == 0)
+        return NULL;
+    return b;
+}
+
 static void do_open(struct plh_client *c, const struct plh_msg_hdr *h, const struct plh_enc_open *o)
 {
     struct enc_client *ec = get_client(c, 1);
@@ -478,7 +486,7 @@ static void do_open(struct plh_client *c, const struct plh_msg_hdr *h, const str
     p->full_range = (int)o->full_range;
 
     char err[256];
-    s->enc = plh_enc_create(NULL, NULL, p, err, sizeof err);
+    s->enc = plh_enc_create(enc_configured_backend(), NULL, p, err, sizeof err);
     if (!s->enc) { destroy_session(s); plh_reply_error(c, h, PLH_E_INVAL, "%s", err); return; }
 
     s->extradata_len = plh_enc_get_extradata(s->enc, s->extradata, sizeof s->extradata);
@@ -796,8 +804,9 @@ static void client_gone(struct plh_client *c)
 
 static int init(void)
 {
-    if (plh_enc_query_caps(NULL, NULL, &g_caps)) {
-        PLH_WARN(MOD, "no encoding backend available");
+    const char *be = enc_configured_backend();
+    if (plh_enc_query_caps(be, NULL, &g_caps)) {
+        PLH_WARN(MOD, "no encoding backend available%s%s", be ? " for " : "", be ? be : "");
         return -1;
     }
     PLH_INFO(MOD, "backend %s: %s (h264 %d max %ux%u, hevc %d max %ux%u)", g_caps.name, g_caps.device,
