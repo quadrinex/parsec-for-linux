@@ -1,19 +1,34 @@
-/* vout.c — virtual display: lifecycle of the KWin virtual output and DISPLAY_STATE. Owner: capture.
+/* vout.c — virtual display: lifecycle of the compositor virtual output and DISPLAY_STATE. Owner: capture.
  * At most one virtual output. Owners (client connections) are counted; the output goes away when the last owner
- * destroys it or disconnects, or when the bridge exits (KWin drops it if the bridge dies: the output belongs to
- * the stream). Settings come from the environment of the bridge and are the single source of truth. */
+ * destroys it or disconnects, or when the bridge exits. Supports KWin (zkde_screencast_unstable_v1),
+ * Hyprland (hyprctl), and Sway/wlroots (swaymsg). Settings come from the environment of the bridge. */
 #define _GNU_SOURCE
 #include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
 #include "cap_internal.h"
 
 #define MOD "vout"
 #define MAX_OWNERS 16
 #define MAX_SUBSCRIBERS 32
+#define MAX_PENDING_PIDS 16
 #define CREATE_POLL_NS 100000000ull /* 100 ms */
 #define CREATE_MAX_POLLS 60         /* 6 s max */
+#define CLI_WAIT_MS 200             /* short bounded wait for hyprctl / swaymsg */
+
+enum vout_compositor {
+    VOUT_COMP_NONE = 0,
+    VOUT_COMP_KWIN,
+    VOUT_COMP_HYPRLAND,
+    VOUT_COMP_SWAY,
+};
 
 struct vout_waiter {
     struct plh_client *client;
@@ -24,7 +39,19 @@ static struct plh_client *owners[MAX_OWNERS];
 static int nowners;
 static struct plh_client *subs[MAX_SUBSCRIBERS];
 static int nsubs;
-static struct plh_vout_create_reply cur; /* valid while cap_kwin_vout_alive() */
+static struct plh_vout_create_reply cur; /* valid while vout_backend_alive() */
+
+/* Multi-compositor state (KWin uses cap_kwin_vout_* untouched; Hyprland/Sway use CLI helpers) */
+static enum vout_compositor active_comp = VOUT_COMP_NONE;
+static int ext_vout_active;
+static char ext_vout_name[PLH_NAME_MAX];
+static uint32_t ext_req_w, ext_req_h, ext_req_hz;
+static int ext_mode_applied;
+static char pre_vout_names[CAP_MAX_OUTPUTS][PLH_NAME_MAX];
+static int pre_vout_count;
+static pid_t pending_pids[MAX_PENDING_PIDS];
+static int npending_pids;
+static int keeper_unsupported_logged;
 
 /* Async creation state machine (non-blocking timer, never stalls the event loop) */
 static int creating;
@@ -47,7 +74,162 @@ static int keeper_tfd = -1;
 static int env_flag(const char *n)
 {
     const char *v = getenv(n);
-    return v && v[0] && strcmp(v, "0") && strcmp(v, "false") && strcmp(v, "no");
+    return v && v[0] && strcmp(v, "0") && strcasecmp(v, "false") && strcasecmp(v, "no");
+}
+
+static int has_desktop_word(const char *list, const char *w)
+{
+    if (!list) return 0;
+    size_t n = strlen(w);
+    for (const char *p = list; (p = strcasestr(p, w)); p += n)
+        if ((p == list || p[-1] == ':') && (p[n] == 0 || p[n] == ':')) return 1;
+    return 0;
+}
+
+static enum vout_compositor detect_compositor(void)
+{
+    const char *hypr = getenv("HYPRLAND_INSTANCE_SIGNATURE");
+    if (hypr && hypr[0]) return VOUT_COMP_HYPRLAND;
+    const char *sway = getenv("SWAYSOCK");
+    if (sway && sway[0]) return VOUT_COMP_SWAY;
+    const char *de = getenv("XDG_CURRENT_DESKTOP");
+    if (env_flag("KDE_FULL_SESSION") || has_desktop_word(de, "KDE") || cap_wl_has_kwin_screencast())
+        return VOUT_COMP_KWIN;
+    return VOUT_COMP_NONE;
+}
+
+static void reap_pending_pids(void)
+{
+    int j = 0;
+    for (int i = 0; i < npending_pids; i++) {
+        int st = 0;
+        pid_t r = waitpid(pending_pids[i], &st, WNOHANG);
+        if (r == 0) pending_pids[j++] = pending_pids[i];
+    }
+    npending_pids = j;
+}
+
+/* Fork+execvp helper with NO shell and a short bounded wait so the bridge event loop never stalls. */
+static int spawn_cmd_argv(const char *const argv[], int timeout_ms)
+{
+    reap_pending_pids();
+    pid_t pid = fork();
+    if (pid < 0) {
+        PLH_ERR(MOD, "fork failed for %s: %s", argv[0], strerror(errno));
+        return PLH_E_IO;
+    }
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        execvp(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+
+    int st = 0;
+    int waited_ms = 0;
+    while (1) {
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid) {
+            if (WIFEXITED(st)) {
+                int code = WEXITSTATUS(st);
+                if (code == 0) return PLH_OK;
+                if (code == 127) {
+                    PLH_WARN(MOD, "command '%s' not found", argv[0]);
+                    return PLH_E_NOENT;
+                }
+                PLH_WARN(MOD, "command '%s' exited with status %d", argv[0], code);
+                return PLH_E_IO;
+            }
+            PLH_WARN(MOD, "command '%s' terminated abnormally", argv[0]);
+            return PLH_E_IO;
+        }
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return PLH_E_IO;
+        }
+        if (waited_ms >= timeout_ms) break;
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 5000000 }; /* 5 ms */
+        nanosleep(&ts, NULL);
+        waited_ms += 5;
+    }
+
+    /* Still running after bounded wait: track pid for non-blocking reap later. */
+    if (npending_pids < MAX_PENDING_PIDS)
+        pending_pids[npending_pids++] = pid;
+    return PLH_OK;
+}
+
+static void snapshot_pre_virtuals(void)
+{
+    struct plh_cap_output outs[CAP_MAX_OUTPUTS];
+    int n = cap_outputs_query(outs, CAP_MAX_OUTPUTS);
+    pre_vout_count = 0;
+    for (int i = 0; i < n && pre_vout_count < CAP_MAX_OUTPUTS; i++) {
+        if (outs[i].flags & PLH_CAP_OUTPUT_VIRTUAL)
+            snprintf(pre_vout_names[pre_vout_count++], PLH_NAME_MAX, "%s", outs[i].name);
+    }
+}
+
+static int was_pre_virtual(const char *name)
+{
+    for (int i = 0; i < pre_vout_count; i++)
+        if (!strcmp(pre_vout_names[i], name)) return 1;
+    return 0;
+}
+
+static int vout_backend_alive(void)
+{
+    if (active_comp == VOUT_COMP_KWIN) return cap_kwin_vout_alive();
+    if (active_comp == VOUT_COMP_HYPRLAND || active_comp == VOUT_COMP_SWAY) return ext_vout_active;
+    return cap_kwin_vout_alive();
+}
+
+static void vout_backend_stop(void)
+{
+    if (active_comp == VOUT_COMP_KWIN) {
+        cap_kwin_vout_stop();
+    } else if (active_comp == VOUT_COMP_HYPRLAND) {
+        if (ext_vout_active) {
+            const char *target = ext_vout_name[0] ? ext_vout_name : PLH_VOUT_NAME;
+            const char *argv[] = { "hyprctl", "output", "remove", target, NULL };
+            spawn_cmd_argv(argv, CLI_WAIT_MS);
+        }
+        ext_vout_active = 0;
+        ext_vout_name[0] = '\0';
+        ext_mode_applied = 0;
+    } else if (active_comp == VOUT_COMP_SWAY) {
+        if (ext_vout_active && ext_vout_name[0]) {
+            const char *argv[] = { "swaymsg", "output", ext_vout_name, "unplug", NULL };
+            spawn_cmd_argv(argv, CLI_WAIT_MS);
+        }
+        ext_vout_active = 0;
+        ext_vout_name[0] = '\0';
+        ext_mode_applied = 0;
+    } else if (cap_kwin_vout_alive()) {
+        cap_kwin_vout_stop();
+    }
+    active_comp = VOUT_COMP_NONE;
+}
+
+static void apply_hyprland_mode(const char *name, uint32_t w, uint32_t h, uint32_t hz)
+{
+    char mon[128];
+    snprintf(mon, sizeof mon, "%s,%ux%u@%u,auto,1", name, w, h, hz);
+    const char *argv[] = { "hyprctl", "keyword", "monitor", mon, NULL };
+    spawn_cmd_argv(argv, CLI_WAIT_MS);
+}
+
+static void apply_sway_mode(const char *name, uint32_t w, uint32_t h, uint32_t hz)
+{
+    char res[64];
+    snprintf(res, sizeof res, "%ux%u@%uHz", w, h, hz);
+    const char *argv[] = { "swaymsg", "output", name, "resolution", res, NULL };
+    spawn_cmd_argv(argv, CLI_WAIT_MS);
 }
 
 /* Proportional clamping to H.264 encoder limits (4096x2304, even sizes only: odd NV12 resets the GPU). */
@@ -97,14 +279,60 @@ static int find_virtual(struct plh_vout_create_reply *r)
 {
     struct plh_cap_output outs[CAP_MAX_OUTPUTS];
     int n = cap_outputs_query(outs, CAP_MAX_OUTPUTS);
-    for (int i = 0; i < n; i++)
-        if (outs[i].flags & PLH_CAP_OUTPUT_VIRTUAL) {
-            r->output_id = outs[i].output_id; r->x = outs[i].x; r->y = outs[i].y;
-            r->width = outs[i].width; r->height = outs[i].height; r->refresh_mhz = outs[i].refresh_mhz;
-            snprintf(r->name, sizeof r->name, "%s", outs[i].name);
-            return 1;
+    const struct plh_cap_output *pick = NULL;
+
+    if (active_comp == VOUT_COMP_HYPRLAND || active_comp == VOUT_COMP_SWAY) {
+        if (ext_vout_name[0]) {
+            for (int i = 0; i < n; i++) {
+                if (!strcmp(outs[i].name, ext_vout_name)) {
+                    pick = &outs[i];
+                    break;
+                }
+            }
         }
-    return 0;
+        if (!pick && active_comp == VOUT_COMP_HYPRLAND) {
+            for (int i = 0; i < n; i++) {
+                if (!strcmp(outs[i].name, PLH_VOUT_NAME)) {
+                    pick = &outs[i];
+                    break;
+                }
+            }
+        }
+        if (!pick) {
+            /* Prefer newly created HEADLESS-* / virtual output not present before creation */
+            for (int i = 0; i < n; i++) {
+                if ((outs[i].flags & PLH_CAP_OUTPUT_VIRTUAL) && !was_pre_virtual(outs[i].name)) {
+                    pick = &outs[i];
+                    break;
+                }
+            }
+        }
+        if (!pick && !ext_vout_name[0]) {
+            for (int i = 0; i < n; i++) {
+                if (outs[i].flags & PLH_CAP_OUTPUT_VIRTUAL) {
+                    pick = &outs[i];
+                    break;
+                }
+            }
+        }
+    } else {
+        for (int i = 0; i < n; i++) {
+            if (outs[i].flags & PLH_CAP_OUTPUT_VIRTUAL) {
+                pick = &outs[i];
+                break;
+            }
+        }
+    }
+
+    if (!pick) return 0;
+    r->output_id = pick->output_id;
+    r->x = pick->x;
+    r->y = pick->y;
+    r->width = pick->width;
+    r->height = pick->height;
+    r->refresh_mhz = pick->refresh_mhz;
+    snprintf(r->name, sizeof r->name, "%s", pick->name);
+    return 1;
 }
 
 static int owner_idx(struct plh_client *c)
@@ -144,8 +372,8 @@ static void fail_waiters(int rc)
 
 static void drop_if_unowned(void)
 {
-    if (nowners == 0 && !creating && !cap_has_virtual_stream() && cap_kwin_vout_alive()) {
-        cap_kwin_vout_stop();
+    if (nowners == 0 && !creating && !cap_has_virtual_stream() && vout_backend_alive()) {
+        vout_backend_stop();
         memset(&cur, 0, sizeof cur);
         PLH_INFO(MOD, "virtual output removed");
         cap_vout_broadcast_state();
@@ -155,6 +383,7 @@ static void drop_if_unowned(void)
 static void lost(void)
 {
     PLH_WARN(MOD, "virtual output lost (KWin closed it)");
+    active_comp = VOUT_COMP_NONE;
     memset(&cur, 0, sizeof cur);
     nowners = 0;
     if (creating) {
@@ -197,8 +426,9 @@ static void finish_create_ok(void)
 static void create_poll_tick(void *data)
 {
     (void)data;
+    reap_pending_pids();
     if (!creating) { create_cancel_timer(); return; }
-    if (!cap_kwin_vout_alive()) {
+    if (!vout_backend_alive()) {
         create_cancel_timer();
         memset(&cur, 0, sizeof cur);
         fail_waiters(PLH_E_IO);
@@ -206,6 +436,28 @@ static void create_poll_tick(void *data)
     }
     struct plh_vout_create_reply now = { 0 };
     if (find_virtual(&now)) {
+        if (active_comp == VOUT_COMP_SWAY && !ext_mode_applied) {
+            snprintf(ext_vout_name, sizeof ext_vout_name, "%s", now.name);
+            apply_sway_mode(ext_vout_name, ext_req_w, ext_req_h, ext_req_hz);
+            ext_mode_applied = 1;
+            create_ok = 1;
+            cur = now;
+            create_prev = now;
+            create_stable = 0;
+            create_polls++;
+            return;
+        }
+        if (active_comp == VOUT_COMP_HYPRLAND && strcmp(now.name, ext_vout_name) != 0) {
+            /* Older Hyprland may assign HEADLESS-* instead of plh-virtual: re-apply mode on actual name */
+            snprintf(ext_vout_name, sizeof ext_vout_name, "%s", now.name);
+            apply_hyprland_mode(ext_vout_name, ext_req_w, ext_req_h, ext_req_hz);
+            create_ok = 1;
+            cur = now;
+            create_prev = now;
+            create_stable = 0;
+            create_polls++;
+            return;
+        }
         create_ok = 1;
         cur = now;
         create_stable = (now.x == create_prev.x && now.y == create_prev.y &&
@@ -217,7 +469,7 @@ static void create_poll_tick(void *data)
     if (create_stable >= 3 || create_polls >= CREATE_MAX_POLLS) {
         create_cancel_timer();
         if (!create_ok) {
-            cap_kwin_vout_stop();
+            vout_backend_stop();
             memset(&cur, 0, sizeof cur);
             fail_waiters(PLH_E_IO);
             return;
@@ -240,7 +492,7 @@ static void request_create(struct plh_client *c, const struct plh_msg_hdr *h, co
         nwaiters++;
         return;
     }
-    if (cap_kwin_vout_alive()) {
+    if (vout_backend_alive()) {
         find_virtual(&cur); /* refresh the rect */
         if (owner_idx(c) < 0) {
             if (nowners >= MAX_OWNERS) {
@@ -260,6 +512,17 @@ static void request_create(struct plh_client *c, const struct plh_msg_hdr *h, co
         return;
     }
 
+    enum vout_compositor comp = detect_compositor();
+    if (comp == VOUT_COMP_NONE) {
+        if (c == KEEPER) {
+            if (!keeper_unsupported_logged++)
+                PLH_INFO(MOD, "keeper: virtual display not supported on this compositor");
+        } else if (h && h->seq) {
+            plh_reply_error(c, h, PLH_E_NOENT, "virtual display not supported on this compositor");
+        }
+        return;
+    }
+
     uint32_t w, h_px, r;
     parse_mode(&w, &h_px, &r);
     if (rq->width && rq->height) {
@@ -269,6 +532,8 @@ static void request_create(struct plh_client *c, const struct plh_msg_hdr *h, co
             return;
         }
     }
+    if (rq->refresh_mhz >= 24000 && rq->refresh_mhz <= 240000)
+        r = rq->refresh_mhz;
     uint32_t w0 = w, h0 = h_px;
     clamp_vout_size(&w, &h_px);
     if (w < 320 || h_px < 200) {
@@ -278,15 +543,50 @@ static void request_create(struct plh_client *c, const struct plh_msg_hdr *h, co
     if (w != w0 || h_px != h0)
         PLH_WARN(MOD, "virtual output size %ux%u adjusted to %ux%u (even, max %ux%u)",
                  w0, h0, w, h_px, PLH_VOUT_MAX_WIDTH, PLH_VOUT_MAX_HEIGHT);
+    uint32_t hz = (r + 500) / 1000;
+    if (hz < 24) hz = 60;
+    if (hz > 240) hz = 240;
+
     memset(&cur, 0, sizeof cur);
-    int rc = cap_kwin_vout_start(PLH_VOUT_NAME, PLH_VOUT_DESCRIPTION, w, h_px, lost);
+    int rc = PLH_E_IO;
+    if (comp == VOUT_COMP_KWIN) {
+        rc = cap_kwin_vout_start(PLH_VOUT_NAME, PLH_VOUT_DESCRIPTION, w, h_px, lost);
+        if (rc == PLH_OK) active_comp = VOUT_COMP_KWIN;
+    } else if (comp == VOUT_COMP_HYPRLAND) {
+        snapshot_pre_virtuals();
+        const char *argv_create[] = { "hyprctl", "output", "create", "headless", PLH_VOUT_NAME, NULL };
+        rc = spawn_cmd_argv(argv_create, CLI_WAIT_MS);
+        if (rc == PLH_OK) {
+            active_comp = VOUT_COMP_HYPRLAND;
+            ext_vout_active = 1;
+            snprintf(ext_vout_name, sizeof ext_vout_name, "%s", PLH_VOUT_NAME);
+            ext_req_w = w;
+            ext_req_h = h_px;
+            ext_req_hz = hz;
+            ext_mode_applied = 1;
+            apply_hyprland_mode(PLH_VOUT_NAME, w, h_px, hz);
+        }
+    } else if (comp == VOUT_COMP_SWAY) {
+        snapshot_pre_virtuals();
+        const char *argv_create[] = { "swaymsg", "create_output", NULL };
+        rc = spawn_cmd_argv(argv_create, CLI_WAIT_MS);
+        if (rc == PLH_OK) {
+            active_comp = VOUT_COMP_SWAY;
+            ext_vout_active = 1;
+            ext_vout_name[0] = '\0';
+            ext_req_w = w;
+            ext_req_h = h_px;
+            ext_req_hz = hz;
+            ext_mode_applied = 0;
+        }
+    }
+
     if (rc) {
         if (c == KEEPER) PLH_WARN(MOD, "keeper: no real output, cannot create the virtual output (%d)", rc);
         else if (h && h->seq) plh_reply_error(c, h, rc, "cannot create the virtual output (%d)", rc);
         return;
     }
-    /* KWin first shows the output at 0,0 and then moves it right of the others: poll asynchronously until
-     * the rect is stable for 3 consecutive 100 ms ticks (or up to 6 s). */
+    /* Wait asynchronously until the new virtual output appears and its rect is stable for 3 ticks (or 6 s max). */
     creating = 1;
     create_polls = 0;
     create_ok = 0;
@@ -300,7 +600,7 @@ static void request_create(struct plh_client *c, const struct plh_msg_hdr *h, co
     create_tfd = plh_timer_add(CREATE_POLL_NS, CREATE_POLL_NS, create_poll_tick, NULL);
     if (create_tfd < 0) {
         creating = 0;
-        cap_kwin_vout_stop();
+        vout_backend_stop();
         memset(&cur, 0, sizeof cur);
         fail_waiters(PLH_E_IO);
     }
@@ -380,6 +680,19 @@ void cap_vout_broadcast_state(void)
 
 void cap_vout_on_outputs_changed(void)
 {
+    if ((active_comp == VOUT_COMP_HYPRLAND || active_comp == VOUT_COMP_SWAY) &&
+        ext_vout_active && !creating && ext_vout_name[0]) {
+        struct plh_vout_create_reply tmp = { 0 };
+        if (!find_virtual(&tmp)) {
+            PLH_WARN(MOD, "virtual output '%s' removed externally", ext_vout_name);
+            ext_vout_active = 0;
+            ext_vout_name[0] = '\0';
+            ext_mode_applied = 0;
+            active_comp = VOUT_COMP_NONE;
+            memset(&cur, 0, sizeof cur);
+            nowners = 0;
+        }
+    }
     cap_vout_broadcast_state();
 }
 
@@ -462,10 +775,12 @@ int cap_vout_stream_acquire(void *owner_tag, uint32_t w, uint32_t h)
 {
     if (!owner_tag) return PLH_E_INVAL;
     if (!env_flag("PLH_VIRTUAL_DISPLAY_AUTO")) return PLH_E_PERM;
+    if (!vout_backend_alive() && !creating && detect_compositor() == VOUT_COMP_NONE)
+        return PLH_E_NOENT;
     struct plh_client *tag = (struct plh_client *)owner_tag;
     struct plh_vout_create rq = { w, h, 0, 0 };
     request_create(tag, NULL, &rq);
-    if (owner_idx(tag) >= 0 && cap_kwin_vout_alive()) return PLH_OK;
+    if (owner_idx(tag) >= 0 && vout_backend_alive()) return PLH_OK;
     if (creating && waiter_has(tag)) return PLH_E_AGAIN;
     return PLH_E_IO;
 }
@@ -497,6 +812,7 @@ static void keeper_release(const char *why)
 static void keeper_tick(void *data)
 {
     (void)data;
+    reap_pending_pids();
     if (!env_flag("PLH_VIRTUAL_DISPLAY_AUTO")) { keeper_release("PLH_VIRTUAL_DISPLAY_AUTO is off"); keeper_zero_ticks = 0; return; }
     struct plh_cap_output outs[CAP_MAX_OUTPUTS];
     int n = cap_outputs_query(outs, CAP_MAX_OUTPUTS);
@@ -505,7 +821,7 @@ static void keeper_tick(void *data)
     for (int i = 0; i < n; i++) if (!(outs[i].flags & PLH_CAP_OUTPUT_VIRTUAL)) real++;
     if (env_flag("PLH_FAKE_NO_OUTPUTS")) real = 0;
     if (real > 0) { keeper_zero_ticks = 0; keeper_release("a real output is back"); return; }
-    if (keeper_owned() && !cap_kwin_vout_alive()) {   /* KWin closed it: own a new one */
+    if (keeper_owned() && !vout_backend_alive()) {   /* compositor closed it: own a new one */
         int i = owner_idx(KEEPER);
         owners[i] = owners[--nowners];
     }
@@ -531,5 +847,6 @@ void cap_vout_fini(void)
     }
     nowners = 0;
     nsubs = 0;
-    cap_kwin_vout_stop();
+    vout_backend_stop();
+    reap_pending_pids();
 }

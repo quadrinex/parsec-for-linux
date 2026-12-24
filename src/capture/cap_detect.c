@@ -27,6 +27,37 @@ static const char *session_kind(void)
     return "";
 }
 
+static int env_truthy(const char *name)
+{
+    const char *v = getenv(name);
+    return v && v[0] && strcmp(v, "0") && strcasecmp(v, "false") && strcasecmp(v, "no");
+}
+
+static const char *detect_wayland_compositor(const char *de, int *is_kwin)
+{
+    const char *hypr = getenv("HYPRLAND_INSTANCE_SIGNATURE");
+    const char *sway = getenv("SWAYSOCK");
+    *is_kwin = 0;
+
+    if (hypr && hypr[0]) return "hyprland";
+    if (sway && sway[0]) return "sway";
+    if (env_truthy("KDE_FULL_SESSION") || has_word(de, "KDE")) {
+        *is_kwin = 1;
+        return "kwin";
+    }
+    if (has_word(de, "Hyprland")) return "hyprland";
+    if (has_word(de, "sway")) return "sway";
+    if (has_word(de, "GNOME") || has_word(de, "ubuntu")) return "gnome";
+    if (has_word(de, "wlroots") || has_word(de, "river") || has_word(de, "wayfire") ||
+        has_word(de, "labwc") || has_word(de, "niri"))
+        return "wlroots";
+    if (cap_wl_has_kwin_screencast()) {
+        *is_kwin = 1;
+        return "kwin";
+    }
+    return (de && de[0]) ? de : "wayland";
+}
+
 int cap_detect_order(const struct cap_backend_ops **order, int max)
 {
     int n = 0;
@@ -34,10 +65,25 @@ int cap_detect_order(const struct cap_backend_ops **order, int max)
     const char *de = getenv("XDG_CURRENT_DESKTOP");
     if (max < 4) return 0;
     if (!strcmp(kind, "wayland")) {
-        /* KDE: zkde_screencast with no dialog (presence checked at bind, falls back to the portal);
-         * GNOME, wlroots (xdg-desktop-portal-wlr), others: ScreenCast portal */
-        if (has_word(de, "KDE")) order[n++] = &cap_backend_kwin;
-        order[n++] = &cap_backend_portal;
+        int is_kwin = 0;
+        const char *comp = detect_wayland_compositor(de, &is_kwin);
+        if (is_kwin) {
+            /* KDE/KWin: zkde_screencast with no dialog, falling back to ScreenCast portal */
+            order[n++] = &cap_backend_kwin;
+            order[n++] = &cap_backend_portal;
+#ifdef PLH_HAVE_X11
+            if (getenv("DISPLAY") && n < max - 1) order[n++] = &cap_backend_x11;
+#endif
+            PLH_INFO(MOD, "compositor 'kwin' detected -> using kwin backend (fallback: portal)");
+        } else {
+            /* Hyprland, Sway/wlroots, GNOME, other Wayland compositors: ScreenCast portal first
+             * to avoid unnecessary KWin protocol probe warnings. */
+            order[n++] = &cap_backend_portal;
+#ifdef PLH_HAVE_X11
+            if (getenv("DISPLAY") && n < max - 1) order[n++] = &cap_backend_x11;
+#endif
+            PLH_INFO(MOD, "compositor '%s' detected -> using portal backend", comp);
+        }
     } else if (!strcmp(kind, "x11")) {
 #ifdef PLH_HAVE_X11
         order[n++] = &cap_backend_x11;
@@ -73,6 +119,6 @@ int cap_outputs_query(struct plh_cap_output *out, int max)
 #endif
     }
     for (int i = 0; i < n; i++)
-        if (!strcmp(out[i].name, CAP_VOUT_CONNECTOR)) out[i].flags |= PLH_CAP_OUTPUT_VIRTUAL;
+        if (cap_output_is_virtual_name(out[i].name)) out[i].flags |= PLH_CAP_OUTPUT_VIRTUAL;
     return n;
 }

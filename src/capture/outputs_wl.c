@@ -40,6 +40,7 @@ struct ctx {
     struct zxdg_output_manager_v1 *xm;
     struct wo outs[CAP_MAX_OUTPUTS];
     int n;
+    int has_kwin_screencast;
 };
 
 struct wl_watch {
@@ -51,11 +52,28 @@ struct wl_watch {
     int ncached;
     int active;
     int dirty;
+    int has_kwin_screencast;
     int reconnect_tfd;
     void (*on_change)(void);
 };
 
 static struct wl_watch watcher = { .reconnect_tfd = -1 };
+static int kwin_screencast_seen;
+
+int cap_wl_has_kwin_screencast(void)
+{
+    return watcher.active ? watcher.has_kwin_screencast : kwin_screencast_seen;
+}
+
+int cap_output_is_virtual_name(const char *name)
+{
+    if (!name || !name[0]) return 0;
+    if (!strcmp(name, PLH_VOUT_NAME)) return 1;
+    if (!strcmp(name, CAP_VOUT_CONNECTOR)) return 1;
+    if (!strncmp(name, "Virtual-plh-", 12)) return 1;
+    if (!strncmp(name, "HEADLESS-", 9)) return 1;
+    return 0;
+}
 
 /* stable ids per connector name during the daemon lifetime */
 static char known[CAP_MAX_OUTPUTS * 4][PLH_NAME_MAX];
@@ -185,7 +203,7 @@ static void build_output(const struct wo *o, int fallback_idx, struct plh_cap_ou
     else if (o->make_model[0]) snprintf(dst->description, PLH_NAME_MAX, "%s", o->make_model);
     dst->output_id = cap_stable_id(dst->name);
     if (dst->x == 0 && dst->y == 0) dst->flags |= PLH_CAP_OUTPUT_PRIMARY;
-    if (!strcmp(dst->name, CAP_VOUT_CONNECTOR)) dst->flags |= PLH_CAP_OUTPUT_VIRTUAL;
+    if (cap_output_is_virtual_name(dst->name)) dst->flags |= PLH_CAP_OUTPUT_VIRTUAL;
 }
 
 static void destroy_wo(struct wo *o)
@@ -215,6 +233,17 @@ static void watch_rebuild_cache(int notify)
         if (next[nn].width > 0 && next[nn].height > 0) nn++;
     }
     if (nn > 1) qsort(next, (size_t)nn, sizeof next[0], cmp_out);
+    if (nn > 0) {
+        int have_primary = 0;
+        for (int i = 0; i < nn; i++)
+            if (next[i].flags & PLH_CAP_OUTPUT_PRIMARY) { have_primary = 1; break; }
+        if (!have_primary) {
+            int first_real = -1;
+            for (int i = 0; i < nn; i++)
+                if (!(next[i].flags & PLH_CAP_OUTPUT_VIRTUAL)) { first_real = i; break; }
+            next[first_real >= 0 ? first_real : 0].flags |= PLH_CAP_OUTPUT_PRIMARY;
+        }
+    }
 
     int changed = (nn != watcher.ncached) ||
                   (nn > 0 && memcmp(next, watcher.cached, (size_t)nn * sizeof next[0]) != 0);
@@ -257,6 +286,9 @@ static void watch_reg_global(void *d, struct wl_registry *r, uint32_t name, cons
                 }
             }
         }
+    } else if (!strcmp(iface, "zkde_screencast_unstable_v1")) {
+        w->has_kwin_screencast = 1;
+        kwin_screencast_seen = 1;
     }
 }
 
@@ -293,6 +325,7 @@ static void watch_disconnect(void)
     }
     watcher.active = 0;
     watcher.dirty = 0;
+    watcher.has_kwin_screencast = 0;
 }
 
 static int watch_connect(int notify);
@@ -412,6 +445,9 @@ static void oneshot_reg_global(void *d, struct wl_registry *r, uint32_t name, co
         if (o->wl) wl_output_add_listener(o->wl, &out_l, o);
     } else if (!strcmp(iface, zxdg_output_manager_v1_interface.name) && !c->xm) {
         c->xm = wl_registry_bind(r, name, &zxdg_output_manager_v1_interface, ver < 3 ? ver : 3);
+    } else if (!strcmp(iface, "zkde_screencast_unstable_v1")) {
+        c->has_kwin_screencast = 1;
+        kwin_screencast_seen = 1;
     }
 }
 static void oneshot_reg_remove(void *d, struct wl_registry *r, uint32_t n) { (void)d; (void)r; (void)n; }
@@ -442,8 +478,9 @@ int cap_outputs_query_wl(struct plh_cap_output *out, int max)
 
     n = 0;
     for (int i = 0; i < c.n && n < max; i++) {
+        if (c.outs[i].mode_w == 0 && !c.outs[i].have_logical_size) continue;
         build_output(&c.outs[i], i, &out[n]);
-        n++;
+        if (out[n].width > 0 && out[n].height > 0) n++;
     }
 
 cleanup:
@@ -452,5 +489,16 @@ cleanup:
     if (c.reg) wl_registry_destroy(c.reg);
     wl_display_disconnect(dpy);
     if (n > 1) qsort(out, (size_t)n, sizeof *out, cmp_out);
+    if (n > 0) {
+        int have_primary = 0;
+        for (int i = 0; i < n; i++)
+            if (out[i].flags & PLH_CAP_OUTPUT_PRIMARY) { have_primary = 1; break; }
+        if (!have_primary) {
+            int first_real = -1;
+            for (int i = 0; i < n; i++)
+                if (!(out[i].flags & PLH_CAP_OUTPUT_VIRTUAL)) { first_real = i; break; }
+            out[first_real >= 0 ? first_real : 0].flags |= PLH_CAP_OUTPUT_PRIMARY;
+        }
+    }
     return n;
 }

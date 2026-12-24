@@ -12,6 +12,8 @@ int cap_outputs_query_wl(struct plh_cap_output *out, int max);
 int cap_outputs_query_x11(struct plh_cap_output *out, int max);
 int cap_outputs_wl_init(void (*on_change)(void));
 void cap_outputs_wl_fini(void);
+int cap_wl_has_kwin_screencast(void);
+int cap_output_is_virtual_name(const char *name);
 uint32_t cap_stable_id(const char *name);
 
 struct cap_stream;

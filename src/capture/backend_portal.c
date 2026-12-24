@@ -31,6 +31,8 @@ struct portal_be {
     sd_bus_slot *call_slot;      /* in-flight async D-Bus method call */
     char  token[40];
     char  session[256];
+    uint32_t cursor_mode;
+    int   cursor_fallback_tried;
     uint32_t pending_node;
     struct cap_pw *pw;
     int   pwfd;
@@ -44,6 +46,7 @@ static unsigned counter;
 static struct portal_be *pstreams;
 
 static void fail(struct portal_be *b, int status, const char *msg);
+static void do_select(struct portal_be *b);
 static void bus_io(int fd, uint32_t ev, void *d);
 
 static void bus_rearm(void)
@@ -166,6 +169,15 @@ static int reply_check(sd_bus_message *m, void *ud, sd_bus_error *err)
     if (b->dead) return 0;
     if (sd_bus_message_is_method_error(m, NULL)) {
         const sd_bus_error *e = sd_bus_message_get_error(m);
+        if (b->step == ST_SELECT && b->cursor_mode == 4u && !b->cursor_fallback_tried) {
+            PLH_WARN(MOD, "stream %u: SelectSources rejected cursor_mode=4 (%s), retrying with cursor_mode=2 (embedded)",
+                     b->s->id, e && e->message ? e->message : "D-Bus error");
+            b->cursor_mode = 2u;
+            b->cursor_fallback_tried = 1;
+            do_select(b);
+            bus_rearm();
+            return 0;
+        }
         char msg[200];
         snprintf(msg, sizeof msg, "portal: %s", e && e->message ? e->message : "D-Bus error");
         fail(b, PLH_E_PERM, msg);
@@ -207,7 +219,7 @@ static void do_select(struct portal_be *b)
         add_str(m, "handle_token", tok) < 0 ||
         add_u32(m, "types", 1) < 0 || /* MONITOR */
         add_bool(m, "multiple", 0) < 0 ||
-        add_u32(m, "cursor_mode", (b->s->flags & PLH_CAP_F_CURSOR_EMBEDDED) ? 2 : 4) < 0 || /* embedded / metadata */
+        add_u32(m, "cursor_mode", b->cursor_mode) < 0 || /* 4 = metadata, fallback 2 = embedded */
         add_u32(m, "persist_mode", 2) < 0 || /* until revoked */
         (cap_token_load(b->s->out.name, rt, sizeof rt) && add_str(m, "restore_token", rt) < 0) ||
         sd_bus_message_close_container(m) < 0) {
@@ -301,8 +313,20 @@ static int on_response(sd_bus_message *m, void *ud, sd_bus_error *err)
     char session[256] = "", restore[256] = "";
     uint32_t node = 0;
     int have_node = 0;
+    int have_size = 0, have_pos = 0;
+    int32_t stream_w = 0, stream_h = 0, stream_x = 0, stream_y = 0;
+    int best_score = -1;
     if (sd_bus_message_read(m, "u", &code) < 0) { fail(b, PLH_E_PROTO, "unreadable reply"); return 0; }
     if (code != 0) {
+        if (b->step == ST_SELECT && b->cursor_mode == 4u && !b->cursor_fallback_tried) {
+            PLH_WARN(MOD, "stream %u: SelectSources failed with cursor_mode=4 (code=%u), retrying with cursor_mode=2 (embedded)",
+                     b->s->id, code);
+            b->cursor_mode = 2u;
+            b->cursor_fallback_tried = 1;
+            do_select(b);
+            bus_rearm();
+            return 0;
+        }
         fail(b, PLH_E_PERM, code == 1 ? "capture refused by the user" : "portal: request failed");
         return 0;
     }
@@ -318,6 +342,9 @@ static int on_response(sd_bus_message *m, void *ud, sd_bus_error *err)
                 if (sd_bus_message_enter_container(m, 'v', "s") > 0) {
                     sd_bus_message_read(m, "s", &v);
                     sd_bus_message_exit_container(m);
+                } else if (!strcmp(k, "session_handle") && sd_bus_message_enter_container(m, 'v', "o") > 0) {
+                    sd_bus_message_read(m, "o", &v);
+                    sd_bus_message_exit_container(m);
                 } else {
                     sd_bus_message_skip(m, "v");
                 }
@@ -326,10 +353,77 @@ static int on_response(sd_bus_message *m, void *ud, sd_bus_error *err)
             } else if (!strcmp(k, "streams")) {
                 if (sd_bus_message_enter_container(m, 'v', "a(ua{sv})") > 0) {
                     if (sd_bus_message_enter_container(m, 'a', "(ua{sv})") > 0) {
-                        if (sd_bus_message_enter_container(m, 'r', "ua{sv}") > 0) {
-                            if (sd_bus_message_read(m, "u", &node) >= 0) have_node = 1;
-                            sd_bus_message_skip(m, "a{sv}");
+                        while (sd_bus_message_enter_container(m, 'r', "ua{sv}") > 0) {
+                            uint32_t s_node = 0;
+                            int s_ok = (sd_bus_message_read(m, "u", &s_node) >= 0);
+                            int s_have_pos = 0, s_have_size = 0;
+                            int32_t sx = 0, sy = 0, sw = 0, sh = 0;
+                            char s_id[PLH_NAME_MAX] = "";
+                            if (sd_bus_message_enter_container(m, 'a', "{sv}") > 0) {
+                                const char *sk;
+                                while (sd_bus_message_enter_container(m, 'e', "sv") > 0) {
+                                    if (sd_bus_message_read(m, "s", &sk) < 0) {
+                                        sd_bus_message_exit_container(m);
+                                        break;
+                                    }
+                                    if (!strcmp(sk, "position")) {
+                                        if (sd_bus_message_enter_container(m, 'v', "(ii)") > 0) {
+                                            if (sd_bus_message_enter_container(m, 'r', "ii") > 0) {
+                                                if (sd_bus_message_read(m, "ii", &sx, &sy) >= 0)
+                                                    s_have_pos = 1;
+                                                sd_bus_message_exit_container(m);
+                                            }
+                                            sd_bus_message_exit_container(m);
+                                        } else {
+                                            sd_bus_message_skip(m, "v");
+                                        }
+                                    } else if (!strcmp(sk, "size")) {
+                                        if (sd_bus_message_enter_container(m, 'v', "(ii)") > 0) {
+                                            if (sd_bus_message_enter_container(m, 'r', "ii") > 0) {
+                                                if (sd_bus_message_read(m, "ii", &sw, &sh) >= 0 && sw > 0 && sh > 0)
+                                                    s_have_size = 1;
+                                                sd_bus_message_exit_container(m);
+                                            }
+                                            sd_bus_message_exit_container(m);
+                                        } else {
+                                            sd_bus_message_skip(m, "v");
+                                        }
+                                    } else if (!strcmp(sk, "id")) {
+                                        const char *iv = NULL;
+                                        if (sd_bus_message_enter_container(m, 'v', "s") > 0) {
+                                            if (sd_bus_message_read(m, "s", &iv) >= 0 && iv)
+                                                snprintf(s_id, sizeof s_id, "%s", iv);
+                                            sd_bus_message_exit_container(m);
+                                        } else {
+                                            sd_bus_message_skip(m, "v");
+                                        }
+                                    } else {
+                                        /* source_type, mapping_id, or compositor-specific keys */
+                                        sd_bus_message_skip(m, "v");
+                                    }
+                                    sd_bus_message_exit_container(m);
+                                }
+                                sd_bus_message_exit_container(m);
+                            }
                             sd_bus_message_exit_container(m);
+                            if (s_ok) {
+                                int score = 0;
+                                if (s_id[0] && !strcmp(s_id, b->s->out.name)) score += 4;
+                                if (s_have_pos && sx == b->s->out.x && sy == b->s->out.y) score += 2;
+                                if (s_have_size && (uint32_t)sw == b->s->out.width && (uint32_t)sh == b->s->out.height)
+                                    score += 1;
+                                if (!have_node || score > best_score) {
+                                    have_node = 1;
+                                    best_score = score;
+                                    node = s_node;
+                                    have_pos = s_have_pos;
+                                    have_size = s_have_size;
+                                    stream_x = sx;
+                                    stream_y = sy;
+                                    stream_w = sw;
+                                    stream_h = sh;
+                                }
+                            }
                         }
                         sd_bus_message_exit_container(m);
                     }
@@ -355,12 +449,23 @@ static int on_response(sd_bus_message *m, void *ud, sd_bus_error *err)
         b->step = ST_START;
         do_start(b); /* the approval dialog, if the token is missing or revoked, appears here */
         break;
-    case ST_START:
+    case ST_START: {
         if (restore[0]) cap_token_save(b->s->out.name, restore);
         if (!have_node) { fail(b, PLH_E_NOENT, "the portal returned no stream"); return 0; }
+        /* Hyprland/wlr/GNOME portals may omit position/size in streams metadata: fall back to s->out */
+        uint32_t eff_w = (have_size && stream_w > 0) ? (uint32_t)stream_w : b->s->out.width;
+        uint32_t eff_h = (have_size && stream_h > 0) ? (uint32_t)stream_h : b->s->out.height;
+        int32_t eff_x = have_pos ? stream_x : b->s->out.x;
+        int32_t eff_y = have_pos ? stream_y : b->s->out.y;
+        if (!b->s->width) b->s->width = eff_w;
+        if (!b->s->height) b->s->height = eff_h;
+        PLH_INFO(MOD, "stream %u: portal stream node=%u %ux%u%s at %d,%d%s (cursor_mode=%u)",
+                 b->s->id, node, eff_w, eff_h, have_size ? "" : " (fallback s->out)",
+                 eff_x, eff_y, have_pos ? "" : " (fallback s->out)", b->cursor_mode);
         b->step = ST_OPEN_PW;
         do_open_pw(b, node);
         break;
+    }
     default: break;
     }
     bus_rearm();
@@ -374,6 +479,7 @@ static int portal_start(struct cap_stream *s, const struct plh_cap_output *out)
     struct portal_be *b = calloc(1, sizeof *b);
     if (!b) return PLH_E_NOMEM;
     b->s = s;
+    b->cursor_mode = (s->flags & PLH_CAP_F_CURSOR_EMBEDDED) ? 2u : 4u;
     b->pwfd = -1;
     b->next = pstreams;
     pstreams = b;

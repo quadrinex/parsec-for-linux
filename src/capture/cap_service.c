@@ -49,12 +49,21 @@ struct cap_frame_ref {
 static uint32_t fmt_to_drm_fourcc(uint32_t fmt)
 {
     switch (fmt) {
-    case PLH_FMT_BGRA8: return DRM_FORMAT_ARGB8888;
-    case PLH_FMT_BGRX8: return DRM_FORMAT_XRGB8888;
-    case PLH_FMT_RGBA8: return DRM_FORMAT_ABGR8888;
-    case PLH_FMT_RGBX8: return DRM_FORMAT_XBGR8888;
-    case PLH_FMT_NV12:  return DRM_FORMAT_NV12;
-    default:            return DRM_FORMAT_ARGB8888;
+    case PLH_FMT_BGRA8:  return DRM_FORMAT_ARGB8888;
+    case PLH_FMT_BGRX8:  return DRM_FORMAT_XRGB8888;
+    case PLH_FMT_RGBA8:  return DRM_FORMAT_ABGR8888;
+    case PLH_FMT_RGBX8:  return DRM_FORMAT_XBGR8888;
+    case PLH_FMT_NV12:   return DRM_FORMAT_NV12;
+#ifdef DRM_FORMAT_P010
+    case PLH_FMT_P010:   return DRM_FORMAT_P010;
+#endif
+#ifdef DRM_FORMAT_ABGR2101010
+    case PLH_FMT_RGBA10: return DRM_FORMAT_ABGR2101010;
+#endif
+#ifdef DRM_FORMAT_ARGB2101010
+    case PLH_FMT_BGRA10: return DRM_FORMAT_ARGB2101010;
+#endif
+    default:             return DRM_FORMAT_ARGB8888;
     }
 }
 

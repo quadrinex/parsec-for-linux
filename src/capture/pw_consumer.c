@@ -48,6 +48,7 @@ struct cap_pw {
     uint64_t           modifier;
     uint32_t           fps;
     int                want_dmabuf;
+    int                want_hdr;
     int                have_fmt;
     uint64_t           frames;
     int                warned_size;
@@ -60,29 +61,77 @@ static int cap_dmabuf_enabled(void)
     return e && *e == '1';
 }
 
+static int pw_hdr_enabled(void)
+{
+    const char *e = getenv("PLH_CAP_HDR");
+    return e && strcmp(e, "1") == 0;
+}
+
 static uint32_t spa_fmt_to_drm_fourcc(uint32_t fmt)
 {
     switch (fmt) {
-    case SPA_VIDEO_FORMAT_BGRA: return DRM_FORMAT_ARGB8888;
-    case SPA_VIDEO_FORMAT_BGRx: return DRM_FORMAT_XRGB8888;
-    case SPA_VIDEO_FORMAT_RGBA: return DRM_FORMAT_ABGR8888;
-    case SPA_VIDEO_FORMAT_RGBx: return DRM_FORMAT_XBGR8888;
-    case SPA_VIDEO_FORMAT_NV12: return DRM_FORMAT_NV12;
-    default:                    return 0;
+    case SPA_VIDEO_FORMAT_BGRA:       return DRM_FORMAT_ARGB8888;
+    case SPA_VIDEO_FORMAT_BGRx:       return DRM_FORMAT_XRGB8888;
+    case SPA_VIDEO_FORMAT_RGBA:       return DRM_FORMAT_ABGR8888;
+    case SPA_VIDEO_FORMAT_RGBx:       return DRM_FORMAT_XBGR8888;
+    case SPA_VIDEO_FORMAT_NV12:       return DRM_FORMAT_NV12;
+#ifdef DRM_FORMAT_ABGR2101010
+    case SPA_VIDEO_FORMAT_ABGR_210LE: return DRM_FORMAT_ABGR2101010;
+#endif
+#ifdef DRM_FORMAT_ARGB2101010
+    case SPA_VIDEO_FORMAT_ARGB_210LE: return DRM_FORMAT_ARGB2101010;
+#endif
+#ifdef DRM_FORMAT_XBGR2101010
+    case SPA_VIDEO_FORMAT_xBGR_210LE: return DRM_FORMAT_XBGR2101010;
+#endif
+#ifdef DRM_FORMAT_XRGB2101010
+    case SPA_VIDEO_FORMAT_xRGB_210LE: return DRM_FORMAT_XRGB2101010;
+#endif
+#ifdef DRM_FORMAT_P010
+    case SPA_VIDEO_FORMAT_P010_10LE:  return DRM_FORMAT_P010;
+#endif
+    default:                          return 0;
     }
 }
 
+static int spa_fmt_is_p010(uint32_t fmt)
+{
+    return fmt == SPA_VIDEO_FORMAT_P010_10LE;
+}
+
 static const struct spa_pod *build_enum_format_pod(struct spa_pod_builder *b, uint32_t w, uint32_t h, uint32_t fps,
-                                                   int with_modifier, int fixated, uint64_t fix_mod)
+                                                   int with_modifier, int fixated, uint64_t fix_mod, int want_hdr)
 {
     struct spa_pod_frame f[2];
     spa_pod_builder_push_object(b, &f[0], SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
-    spa_pod_builder_add(b,
-        SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
-        SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-        SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(5, SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_BGRA,
-                                                        SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_RGBA, SPA_VIDEO_FORMAT_RGBx),
-        0);
+    if (want_hdr) {
+        spa_pod_builder_add(b,
+            SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+            SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+            SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(10,
+                SPA_VIDEO_FORMAT_ABGR_210LE,
+                SPA_VIDEO_FORMAT_ABGR_210LE,
+                SPA_VIDEO_FORMAT_ARGB_210LE,
+                SPA_VIDEO_FORMAT_xBGR_210LE,
+                SPA_VIDEO_FORMAT_xRGB_210LE,
+                SPA_VIDEO_FORMAT_P010_10LE,
+                SPA_VIDEO_FORMAT_BGRA,
+                SPA_VIDEO_FORMAT_BGRx,
+                SPA_VIDEO_FORMAT_RGBA,
+                SPA_VIDEO_FORMAT_RGBx),
+            0);
+    } else {
+        spa_pod_builder_add(b,
+            SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+            SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+            SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(5,
+                SPA_VIDEO_FORMAT_BGRA,
+                SPA_VIDEO_FORMAT_BGRA,
+                SPA_VIDEO_FORMAT_BGRx,
+                SPA_VIDEO_FORMAT_RGBA,
+                SPA_VIDEO_FORMAT_RGBx),
+            0);
+    }
     if (with_modifier) {
         if (fixated) {
             spa_pod_builder_prop(b, SPA_FORMAT_VIDEO_modifier, SPA_POD_PROP_FLAG_MANDATORY);
@@ -216,17 +265,18 @@ static void on_param_changed(void *d, uint32_t id, const struct spa_pod *param)
         uint8_t fbuf[2048];
         struct spa_pod_builder fb = SPA_POD_BUILDER_INIT(fbuf, sizeof fbuf);
         const struct spa_pod *fparams[2];
-        fparams[0] = build_enum_format_pod(&fb, p->s->width, p->s->height, p->fps, 1, 1, p->modifier);
-        fparams[1] = build_enum_format_pod(&fb, p->s->width, p->s->height, p->fps, 0, 0, 0);
+        fparams[0] = build_enum_format_pod(&fb, p->s->width, p->s->height, p->fps, 1, 1, p->modifier, p->want_hdr);
+        fparams[1] = build_enum_format_pod(&fb, p->s->width, p->s->height, p->fps, 0, 0, 0, p->want_hdr);
         pw_stream_update_params(p->stream, fparams, 2);
         return;
     }
 
     p->have_fmt = 1;
-    PLH_INFO(MOD, "stream %u: format %s %ux%u, %u/%u fps, modifier 0x%llx%s", p->s->id,
+    PLH_INFO(MOD, "stream %u: format %s %ux%u, %u/%u fps, modifier 0x%llx%s%s", p->s->id,
              spa_debug_type_find_short_name(spa_type_video_format, p->fmt.format), p->fmt.size.width,
              p->fmt.size.height, p->fmt.max_framerate.num, p->fmt.max_framerate.denom,
-             (unsigned long long)p->modifier, p->want_dmabuf ? " (dmabuf enabled)" : "");
+             (unsigned long long)p->modifier, p->want_dmabuf ? " (dmabuf enabled)" : "",
+             p->want_hdr ? " (hdr enabled)" : "");
 
     uint8_t buf[2048];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof buf);
@@ -317,9 +367,64 @@ static void copy_cursor(struct cap_pw *p, struct spa_buffer *b)
     else cap_stream_cursor(s, 1, x, y, NULL, 0, 0, 0, mc->hotspot.x, mc->hotspot.y);
 }
 
+static uint8_t clamp_u8(int32_t v)
+{
+    if (v < 0) return 0;
+    if (v > 255) return 255;
+    return (uint8_t)v;
+}
+
+static void copy_p010_to_bgra(uint8_t *dst, uint32_t dstride,
+                              const uint8_t *y_plane, uint32_t y_stride,
+                              const uint8_t *uv_plane, uint32_t uv_stride,
+                              uint32_t w, uint32_t h)
+{
+    for (uint32_t y = 0; y < h; y++) {
+        const uint16_t *yr = (const uint16_t *)(y_plane + (size_t)y * y_stride);
+        const uint16_t *uvr = (const uint16_t *)(uv_plane + (size_t)(y >> 1) * uv_stride);
+        uint32_t *dr = (uint32_t *)(dst + (size_t)y * dstride);
+        for (uint32_t x = 0; x < w; x++) {
+            /* P010 stores 10-bit samples in the MSB (bits 15..6); top 8 bits are val >> 8. */
+            int32_t Y = (int32_t)(yr[x] >> 8) - 16;
+            uint32_t cx = (x & ~1u);
+            int32_t U = (int32_t)(uvr[cx] >> 8) - 128;
+            int32_t V = (int32_t)(uvr[cx + 1] >> 8) - 128;
+            /* BT.709 limited-range integer approximation */
+            int32_t c = 298 * Y;
+            uint32_t r = clamp_u8((c + 459 * V + 128) >> 8);
+            uint32_t g = clamp_u8((c - 55 * U - 136 * V + 128) >> 8);
+            uint32_t b = clamp_u8((c + 541 * U + 128) >> 8);
+            dr[x] = 0xff000000u | (r << 16) | (g << 8) | b;
+        }
+    }
+}
+
 static void copy_pixels_bgra(uint8_t *dst, uint32_t dstride, const uint8_t *src, uint32_t sstride,
                              uint32_t w, uint32_t h, uint32_t spa_fmt)
 {
+    /* 10-bit packed RGB (2:10:10:10 little-endian) down-converted to 8-bit BGRA */
+    if (spa_fmt == SPA_VIDEO_FORMAT_ARGB_210LE || spa_fmt == SPA_VIDEO_FORMAT_xRGB_210LE ||
+        spa_fmt == SPA_VIDEO_FORMAT_ABGR_210LE || spa_fmt == SPA_VIDEO_FORMAT_xBGR_210LE) {
+        int bgr_order = (spa_fmt == SPA_VIDEO_FORMAT_ABGR_210LE || spa_fmt == SPA_VIDEO_FORMAT_xBGR_210LE);
+        int fill_alpha = (spa_fmt == SPA_VIDEO_FORMAT_xRGB_210LE || spa_fmt == SPA_VIDEO_FORMAT_xBGR_210LE);
+        for (uint32_t y = 0; y < h; y++) {
+            const uint32_t *sr = (const uint32_t *)(src + (size_t)y * sstride);
+            uint32_t *dr = (uint32_t *)(dst + (size_t)y * dstride);
+            for (uint32_t x = 0; x < w; x++) {
+                uint32_t v = sr[x];
+                uint32_t c0 = (v >> 2) & 0xffu;       /* bits [9:0]   >> 2 */
+                uint32_t c1 = (v >> 12) & 0xffu;      /* bits [19:10] >> 2 */
+                uint32_t c2 = (v >> 22) & 0xffu;      /* bits [29:20] >> 2 */
+                uint32_t a8 = fill_alpha ? 0xffu : (((v >> 30) & 3u) * 0x55u);
+                uint32_t r8 = bgr_order ? c0 : c2;
+                uint32_t g8 = c1;
+                uint32_t b8 = bgr_order ? c2 : c0;
+                dr[x] = (a8 << 24) | (r8 << 16) | (g8 << 8) | b8;
+            }
+        }
+        return;
+    }
+
     int swap = (spa_fmt == SPA_VIDEO_FORMAT_RGBA || spa_fmt == SPA_VIDEO_FORMAT_RGBx);
     int fill_alpha = (spa_fmt == SPA_VIDEO_FORMAT_BGRx || spa_fmt == SPA_VIDEO_FORMAT_RGBx);
     for (uint32_t y = 0; y < h; y++) {
@@ -431,9 +536,12 @@ static void on_process(void *d)
                 }
                 dv.fd[i] = (int)di->fd;
                 dv.offset[i] = di->chunk ? di->chunk->offset : 0;
+                uint32_t def_pitch = spa_fmt_is_p010(p->fmt.format)
+                                         ? (w * 2)
+                                         : (i == 0 ? w * 4 : w);
                 dv.pitch[i] = (di->chunk && di->chunk->stride > 0)
                                   ? (uint32_t)di->chunk->stride
-                                  : (i == 0 ? w * 4 : w);
+                                  : def_pitch;
                 dv.obj_size[i] = di->maxsize ? (uint64_t)di->maxsize : (uint64_t)dv.pitch[i] * h;
             }
 
@@ -443,7 +551,7 @@ static void on_process(void *d)
                 if (dst) {
                     cap_stream_attach_dmabuf(s, slot, &dv);
                     int copied = 0;
-                    if (p->modifier == DRM_FORMAT_MOD_LINEAR) {
+                    if (p->modifier == DRM_FORMAT_MOD_LINEAR && !spa_fmt_is_p010(p->fmt.format)) {
                         uint32_t off = dv.offset[0];
                         uint32_t sstride = dv.pitch[0];
                         uint64_t need = (uint64_t)(h - 1) * sstride + (uint64_t)w * 4;
@@ -469,6 +577,44 @@ static void on_process(void *d)
                         p->slot_zeroed[slot] = 1;
                     }
                     cap_stream_commit_frame_dirty(s, slot, pts, PLH_CAP_FRAME_F_DMABUF_BACKED, dirty, ndirty);
+                    p->frames++;
+                }
+            }
+        } else if (!is_dmabuf && w > 0 && h > 0 && spa_fmt_is_p010(p->fmt.format) &&
+                   dd->chunk->stride >= 0 && dd->chunk->offset < dd->maxsize) {
+            uint32_t y_stride = dd->chunk->stride ? (uint32_t)dd->chunk->stride : w * 2;
+            uint32_t uv_min = ((w + 1u) & ~1u) * 2u;
+            uint32_t uv_h = (h + 1u) / 2u;
+            const uint8_t *y_ptr = NULL;
+            const uint8_t *uv_ptr = NULL;
+            uint32_t uv_stride = 0;
+            uint64_t y_need = (uint64_t)(h - 1) * y_stride + (uint64_t)w * 2;
+            if (y_stride >= w * 2 && y_need <= dd->maxsize - dd->chunk->offset && y_need <= dd->chunk->size) {
+                y_ptr = (const uint8_t *)dd->data + dd->chunk->offset;
+                if (b->n_datas >= 2 && b->datas[1].data && b->datas[1].chunk &&
+                    b->datas[1].chunk->stride >= 0 && b->datas[1].chunk->offset < b->datas[1].maxsize) {
+                    struct spa_data *d1 = &b->datas[1];
+                    uv_stride = d1->chunk->stride ? (uint32_t)d1->chunk->stride : uv_min;
+                    uint64_t uv_need = (uint64_t)(uv_h - 1) * uv_stride + uv_min;
+                    if (uv_stride >= uv_min && uv_need <= d1->maxsize - d1->chunk->offset && uv_need <= d1->chunk->size)
+                        uv_ptr = (const uint8_t *)d1->data + d1->chunk->offset;
+                } else {
+                    /* Single contiguous MemFd/MemPtr buffer: UV plane immediately follows Y plane */
+                    uint64_t uv_off = (uint64_t)dd->chunk->offset + (uint64_t)y_stride * h;
+                    uv_stride = y_stride;
+                    uint64_t uv_need = (uint64_t)(uv_h - 1) * uv_stride + uv_min;
+                    if (uv_stride >= uv_min && uv_off < dd->maxsize &&
+                        uv_need <= dd->maxsize - uv_off &&
+                        (uint64_t)y_stride * h + uv_need <= dd->chunk->size)
+                        uv_ptr = (const uint8_t *)dd->data + uv_off;
+                }
+            }
+            if (y_ptr && uv_ptr) {
+                uint32_t slot;
+                uint8_t *dst = cap_stream_begin_frame(s, &slot);
+                if (dst) {
+                    copy_p010_to_bgra(dst, s->stride, y_ptr, y_stride, uv_ptr, uv_stride, w, h);
+                    cap_stream_commit_frame_dirty(s, slot, pts, 0, dirty, ndirty);
                     p->frames++;
                 }
             }
@@ -503,6 +649,7 @@ struct cap_pw *cap_pw_start(struct cap_stream *s, int pw_fd, const char *target,
     if (!p) return NULL;
     p->s = s;
     p->want_dmabuf = cap_dmabuf_enabled();
+    p->want_hdr = pw_hdr_enabled();
     p->modifier = DRM_FORMAT_MOD_INVALID;
     p->conn = conn_get(pw_fd);
     if (!p->conn) { free(p); return NULL; }
@@ -524,10 +671,10 @@ struct cap_pw *cap_pw_start(struct cap_stream *s, int pw_fd, const char *target,
     const struct spa_pod *params[2];
     uint32_t nparams = 0;
     if (p->want_dmabuf) {
-        params[nparams++] = build_enum_format_pod(&b, s->width, s->height, fps, 1, 0, 0);
-        params[nparams++] = build_enum_format_pod(&b, s->width, s->height, fps, 0, 0, 0);
+        params[nparams++] = build_enum_format_pod(&b, s->width, s->height, fps, 1, 0, 0, p->want_hdr);
+        params[nparams++] = build_enum_format_pod(&b, s->width, s->height, fps, 0, 0, 0, p->want_hdr);
     } else {
-        params[nparams++] = build_enum_format_pod(&b, s->width, s->height, fps, 0, 0, 0);
+        params[nparams++] = build_enum_format_pod(&b, s->width, s->height, fps, 0, 0, 0, p->want_hdr);
     }
     int r = pw_stream_connect(p->stream, PW_DIRECTION_INPUT, node_id ? node_id : PW_ID_ANY,
                               PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS, params, nparams);
