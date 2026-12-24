@@ -35,6 +35,7 @@ enum plh_msg_type_encode {
     PLH_MSG_ENC_CLOSE       = 0x0205, /* C->D plh_enc_session_ref; empty reply */
     PLH_MSG_ENC_RECONFIG_EX = 0x0206, /* C->D plh_enc_reconfig_ex; empty reply */
     PLH_MSG_ENC_EXTRADATA   = 0x0207, /* C->D plh_enc_session_ref; reply raw SPS/PPS (or VPS/SPS/PPS) bytes */
+    PLH_MSG_ENC_STATS       = 0x0208, /* C->D empty; reply plh_enc_stats (live encode telemetry) */
 };
 
 enum plh_enc_codec_id { PLH_ENC_CODEC_H264 = 0, PLH_ENC_CODEC_HEVC = 1, PLH_ENC_CODEC_AV1 = 2 };
@@ -53,9 +54,11 @@ struct plh_enc_caps_reply {
 };
 PLH_STATIC_ASSERT(sizeof(struct plh_enc_caps_reply) == 200, "enc_caps_reply");
 
+#define PLH_ENC_OPEN_F_HDR10 0x1u
+
 struct plh_enc_open {
-    uint32_t codec;                  /* plh_enc_codec_id (H264 or HEVC) */
-    uint32_t profile;                /* profile_idc (66/77/100; HEVC 1); 0 = default */
+    uint32_t codec;                  /* plh_enc_codec_id (H264, HEVC, or AV1) */
+    uint32_t profile;                /* profile_idc (66/77/100; HEVC 1/2; AV1 0); 0 = default */
     uint32_t width, height;          /* encoded size (16..16384) */
     uint32_t fps_num, fps_den;       /* 0 = default (60/1); <= 65535 */
     uint32_t rc;                     /* plh_enc_rc_id (CQP/CBR/VBR) */
@@ -66,7 +69,7 @@ struct plh_enc_open {
     uint32_t full_range;
     uint32_t in_format;              /* plh_pixel_format of the slots */
     uint32_t in_slot_count;          /* 0 = 2, clamped to 4 */
-    uint32_t reserved;
+    uint32_t flags;                  /* PLH_ENC_OPEN_F_* (formerly reserved) */
 };
 PLH_STATIC_ASSERT(sizeof(struct plh_enc_open) == 80, "enc_open");
 
@@ -139,6 +142,26 @@ struct plh_enc_session_ref {
     uint32_t reserved;
 };
 PLH_STATIC_ASSERT(sizeof(struct plh_enc_session_ref) == 8, "enc_session_ref");
+
+#define PLH_ENC_STATS_F_HDR10  0x1u
+#define PLH_ENC_STATS_F_DMABUF 0x2u
+
+struct plh_enc_stats {
+    uint32_t active_sessions;
+    uint32_t codec;                  /* enum plh_enc_codec_id */
+    uint32_t width, height;
+    uint32_t fps_num, fps_den;
+    uint32_t bitrate;                /* target bitrate in bit/s */
+    uint32_t flags;                  /* PLH_ENC_STATS_F_* */
+    uint64_t frames_encoded;
+    uint64_t dmabuf_frames;
+    uint64_t shm_frames;
+    uint64_t last_encode_ns;
+    uint64_t last_upload_ns;
+    uint64_t bytes_encoded;
+    char     backend[16];            /* "vaapi", "nvenc", "software" */
+};
+PLH_STATIC_ASSERT(sizeof(struct plh_enc_stats) == 96, "enc_stats");
 
 #define PLH_ENC_SHM_MAGIC 0x434e4548u /* "HENC" */
 struct plh_enc_shm_header {

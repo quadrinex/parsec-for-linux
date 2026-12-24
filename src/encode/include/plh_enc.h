@@ -19,14 +19,16 @@
 extern "C" {
 #endif
 
-typedef enum { PLH_CODEC_H264 = 0, PLH_CODEC_HEVC = 1 } plh_codec;
+typedef enum { PLH_CODEC_H264 = 0, PLH_CODEC_HEVC = 1, PLH_CODEC_AV1 = 2 } plh_codec;
 
 /* Profiles: standard profile_idc values. */
 enum {
-    PLH_PROFILE_H264_CB   = 66,  /* Constrained Baseline */
-    PLH_PROFILE_H264_MAIN = 77,
-    PLH_PROFILE_H264_HIGH = 100,
-    PLH_PROFILE_HEVC_MAIN = 1,
+    PLH_PROFILE_H264_CB     = 66,  /* Constrained Baseline */
+    PLH_PROFILE_H264_MAIN   = 77,
+    PLH_PROFILE_H264_HIGH   = 100,
+    PLH_PROFILE_HEVC_MAIN   = 1,
+    PLH_PROFILE_HEVC_MAIN10 = 2,
+    PLH_PROFILE_AV1_MAIN    = 0,
 };
 
 typedef enum { PLH_RC_CQP = 0, PLH_RC_CBR = 1, PLH_RC_VBR = 2 } plh_rc_mode;
@@ -45,6 +47,7 @@ typedef struct plh_enc_params {
     uint32_t    idr_period;     /* 0 = infinite (IDR only on demand) */
     int         quality;        /* -1 = default; 0 = max speed ... 2 = quality */
     int         full_range;     /* 0 = limited range (default), 1 = full */
+    int         hdr10;          /* 1 = 10-bit PQ / BT.2020 (HEVC Main10 / AV1 10-bit) */
 } plh_enc_params;
 
 /* Input formats = DRM fourcc codes (drm_fourcc.h). Supported:
@@ -82,7 +85,8 @@ typedef struct plh_enc_caps {
     int      h264, hevc, av1;
     uint32_t h264_max_w, h264_max_h;
     uint32_t hevc_max_w, hevc_max_h;
-    int      dmabuf_import, rgb_input;
+    uint32_t av1_max_w, av1_max_h;
+    int      dmabuf_import, rgb_input, hdr10;
 } plh_enc_caps;
 
 /* backend = NULL or "auto": first available backend.

@@ -127,8 +127,9 @@ static void hevc_nal(bw *w, int type) { put(w, 0, 1); put(w, (uint32_t)type, 6);
 
 static void hevc_ptl(const plh_hdr_cfg *c, bw *w)
 {
-    put(w, 0, 2); u1(w, 0); put(w, 1, 5);       /* space, tier, Main */
-    put(w, 0x60000000u, 32);                    /* compatibility: Main + Main10 */
+    int main10 = c->hdr10 || c->profile == PLH_PROFILE_HEVC_MAIN10;
+    put(w, 0, 2); u1(w, 0); put(w, main10 ? 2u : 1u, 5); /* space, tier, Main10 / Main */
+    put(w, main10 ? 0x20000000u : 0x60000000u, 32);      /* compatibility: Main10 only / Main + Main10 */
     u1(w, 1); u1(w, 0); u1(w, 0); u1(w, 1);     /* progressive, !interlaced, !non_packed, frame_only */
     put(w, 0, 32); put(w, 0, 12);               /* 43 reserved + inbld */
     put(w, (uint32_t)c->level_idc, 8);
@@ -152,6 +153,7 @@ static void hevc_vps(const plh_hdr_cfg *c, bw *w)
 
 static void hevc_sps(const plh_hdr_cfg *c, bw *w)
 {
+    int main10 = c->hdr10 || c->profile == PLH_PROFILE_HEVC_MAIN10;
     hevc_nal(w, 33);
     put(w, 0, 4); put(w, 0, 3); u1(w, 1);
     hevc_ptl(c, w);
@@ -161,7 +163,7 @@ static void hevc_sps(const plh_hdr_cfg *c, bw *w)
     int crop = c->coded_w != c->width || c->coded_h != c->height;
     u1(w, crop);
     if (crop) { ue(w, 0); ue(w, (c->coded_w - c->width) / 2); ue(w, 0); ue(w, (c->coded_h - c->height) / 2); }
-    ue(w, 0); ue(w, 0);                         /* bit depths */
+    ue(w, main10 ? 2u : 0u); ue(w, main10 ? 2u : 0u); /* bit depths (8-bit or 10-bit) */
     ue(w, PLH_HEVC_LOG2_MAX_POC_LSB - 4);
     u1(w, 0); ue(w, 1); ue(w, 0); ue(w, 0);     /* ordering info */
     ue(w, (uint32_t)c->log2_min_cb_minus3); ue(w, (uint32_t)c->log2_diff_max_min_cb);
@@ -178,7 +180,11 @@ static void hevc_sps(const plh_hdr_cfg *c, bw *w)
     u1(w, 1);                                   /* vui */
     u1(w, 0); u1(w, 0);
     u1(w, 1); put(w, 5, 3); u1(w, c->full_range); u1(w, 1);
-    put(w, 1, 8); put(w, 1, 8); put(w, 1, 8);
+    if (main10) {
+        put(w, 9, 8); put(w, 16, 8); put(w, 9, 8);  /* BT.2020 / SMPTE ST 2084 PQ / BT.2020 NCL */
+    } else {
+        put(w, 1, 8); put(w, 1, 8); put(w, 1, 8);   /* BT.709 */
+    }
     u1(w, 0); u1(w, 0); u1(w, 0); u1(w, 0); u1(w, 0);
     u1(w, 1); put(w, c->fps_den, 32); put(w, c->fps_num, 32); u1(w, 0); u1(w, 0);
     u1(w, 1);                                   /* bitstream_restriction */

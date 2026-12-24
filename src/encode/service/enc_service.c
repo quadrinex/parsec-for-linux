@@ -37,11 +37,13 @@ struct enc_session {
     uint64_t           in_offset, in_slot_size, out_offset, out_size;
     plh_surface       *surf_rgb, *surf_nv12;
     uint32_t           surf_rgb_fourcc;
+    uint32_t           surf_yuv_fourcc;
     struct dmabuf_cache_entry db_cache[DMABUF_CACHE_SIZE];
     uint64_t           db_lru_clock;
 
     uint8_t            extradata[512];
     int                extradata_len;
+    int                active_counted;
 
     pthread_t          worker;
     int                worker_started;
@@ -68,6 +70,7 @@ struct enc_session {
     uint32_t           recfg_qp_i, recfg_qp_p;
 
     int                res_status;
+    int                res_used_dmabuf;
     char               res_err[128];
     struct plh_enc_frame_reply res_rep;
 };
@@ -78,22 +81,39 @@ struct enc_client {
 
 static uint32_t next_session_id = 1;
 static plh_enc_caps g_caps;
+static struct plh_enc_stats g_stats;
 
 static uint32_t drm_of(uint32_t f)
 {
     switch (f) {
-    case PLH_FMT_BGRA8: return DRM_FORMAT_ARGB8888;
-    case PLH_FMT_BGRX8: return DRM_FORMAT_XRGB8888;
-    case PLH_FMT_RGBA8: return DRM_FORMAT_ABGR8888;
-    case PLH_FMT_RGBX8: return DRM_FORMAT_XBGR8888;
-    case PLH_FMT_NV12:  return DRM_FORMAT_NV12;
+    case PLH_FMT_BGRA8:  return DRM_FORMAT_ARGB8888;
+    case PLH_FMT_BGRX8:  return DRM_FORMAT_XRGB8888;
+    case PLH_FMT_RGBA8:  return DRM_FORMAT_ABGR8888;
+    case PLH_FMT_RGBX8:  return DRM_FORMAT_XBGR8888;
+    case PLH_FMT_NV12:   return DRM_FORMAT_NV12;
+    case PLH_FMT_P010:   return DRM_FORMAT_P010;
+    case PLH_FMT_RGBA10: return DRM_FORMAT_ABGR2101010;
+    case PLH_FMT_BGRA10: return DRM_FORMAT_ARGB2101010;
     }
     return 0;
+}
+
+static int is_semiplanar(uint32_t f)
+{
+    return f == PLH_FMT_NV12 || f == PLH_FMT_P010;
 }
 
 static void destroy_session(struct enc_session *s)
 {
     if (!s) return;
+    if (s->active_counted) {
+        s->active_counted = 0;
+        if (g_stats.active_sessions > 0) g_stats.active_sessions--;
+        if (g_stats.active_sessions == 0) {
+            g_stats.flags = 0;
+            snprintf(g_stats.backend, sizeof g_stats.backend, "%s", g_caps.name);
+        }
+    }
     if (s->worker_started) {
         pthread_mutex_lock(&s->mu);
         s->stop = 1;
@@ -150,16 +170,17 @@ static struct enc_session **find(struct plh_client *c, uint32_t id)
     return NULL;
 }
 
-static plh_surface *ensure_cpu_surface(struct enc_session *s, uint32_t fourcc, int nv12)
+static plh_surface *ensure_cpu_surface(struct enc_session *s, uint32_t fourcc, int semiplanar)
 {
-    plh_surface **surf = nv12 ? &s->surf_nv12 : &s->surf_rgb;
-    if (!nv12 && *surf && s->surf_rgb_fourcc != fourcc) {
+    plh_surface **surf = semiplanar ? &s->surf_nv12 : &s->surf_rgb;
+    uint32_t *cur_fourcc = semiplanar ? &s->surf_yuv_fourcc : &s->surf_rgb_fourcc;
+    if (*surf && *cur_fourcc != fourcc) {
         plh_enc_release_surface(s->enc, *surf);
         *surf = NULL;
     }
     if (!*surf) {
         *surf = plh_enc_alloc_surface(s->enc, fourcc);
-        if (*surf && !nv12) s->surf_rgb_fourcc = fourcc;
+        if (*surf) *cur_fourcc = fourcc;
     }
     return *surf;
 }
@@ -214,11 +235,13 @@ static plh_surface *dmabuf_cache_get(struct enc_session *s, const struct plh_cap
 }
 
 static void run_encode_job(struct enc_session *s, const struct plh_enc_frame *f,
-                           int *out_status, char *out_err, size_t err_cap,
+                           int *out_status, int *out_used_dmabuf,
+                           char *out_err, size_t err_cap,
                            struct plh_enc_frame_reply *out_rep)
 {
     memset(out_rep, 0, sizeof *out_rep);
     out_err[0] = '\0';
+    *out_used_dmabuf = 0;
 
     plh_surface *surf = NULL;
     int temp_surf = 0;
@@ -244,6 +267,7 @@ static void run_encode_job(struct enc_session *s, const struct plh_enc_frame *f,
             surf = dmabuf_cache_get(s, &view, &temp_surf);
             if (surf) {
                 upload_ns = 0;
+                *out_used_dmabuf = 1;
             } else if (!view.cpu_ptr) {
                 *out_status = PLH_E_IO;
                 snprintf(out_err, err_cap, "%s", plh_enc_last_error(s->enc));
@@ -256,8 +280,8 @@ static void run_encode_job(struct enc_session *s, const struct plh_enc_frame *f,
                 snprintf(out_err, err_cap, "capture frame has no accessible pixel buffer");
                 goto out;
             }
-            int nv12 = (view.drm_fourcc == DRM_FORMAT_NV12);
-            surf = ensure_cpu_surface(s, view.drm_fourcc, nv12);
+            int semiplanar = (view.drm_fourcc == DRM_FORMAT_NV12 || view.drm_fourcc == DRM_FORMAT_P010);
+            surf = ensure_cpu_surface(s, view.drm_fourcc, semiplanar);
             if (!surf) {
                 *out_status = PLH_E_IO;
                 snprintf(out_err, err_cap, "%s", plh_enc_last_error(s->enc));
@@ -266,8 +290,8 @@ static void run_encode_job(struct enc_session *s, const struct plh_enc_frame *f,
             uint64_t uv_off = view.offset[1] ? view.offset[1]
                                              : (uint64_t)view.cpu_stride * view.height;
             uint32_t uv_stride = view.pitch[1] ? view.pitch[1] : view.cpu_stride;
-            const void *planes[2] = { view.cpu_ptr, nv12 ? view.cpu_ptr + uv_off : NULL };
-            const uint32_t strides[2] = { view.cpu_stride, nv12 ? uv_stride : 0 };
+            const void *planes[2] = { view.cpu_ptr, semiplanar ? view.cpu_ptr + uv_off : NULL };
+            const uint32_t strides[2] = { view.cpu_stride, semiplanar ? uv_stride : 0 };
             uint64_t t0 = plh_now_ns();
             if (plh_enc_upload(s->enc, surf, planes, strides)) {
                 *out_status = PLH_E_IO;
@@ -278,16 +302,16 @@ static void run_encode_job(struct enc_session *s, const struct plh_enc_frame *f,
         }
     } else {
         uint32_t fourcc = drm_of(f->format);
-        int nv12 = (f->format == PLH_FMT_NV12);
-        surf = ensure_cpu_surface(s, fourcc, nv12);
+        int semiplanar = is_semiplanar(f->format);
+        surf = ensure_cpu_surface(s, fourcc, semiplanar);
         if (!surf) {
             *out_status = PLH_E_IO;
             snprintf(out_err, err_cap, "%s", plh_enc_last_error(s->enc));
             return;
         }
         const uint8_t *base = (const uint8_t *)s->shm.map + s->in_offset + f->slot * s->in_slot_size;
-        const void *planes[2] = { base, nv12 ? base + f->uv_offset : NULL };
-        const uint32_t strides[2] = { f->stride, nv12 ? f->stride : 0 };
+        const void *planes[2] = { base, semiplanar ? base + f->uv_offset : NULL };
+        const uint32_t strides[2] = { f->stride, semiplanar ? f->stride : 0 };
         uint64_t t0 = plh_now_ns();
         if (plh_enc_upload(s->enc, surf, planes, strides)) {
             *out_status = PLH_E_IO;
@@ -362,12 +386,14 @@ static void *enc_worker_main(void *arg)
         }
 
         int status = PLH_OK;
+        int used_dmabuf = 0;
         char err[128];
         struct plh_enc_frame_reply rep;
-        run_encode_job(s, &f, &status, err, sizeof err, &rep);
+        run_encode_job(s, &f, &status, &used_dmabuf, err, sizeof err, &rep);
 
         pthread_mutex_lock(&s->mu);
         s->res_status = status;
+        s->res_used_dmabuf = used_dmabuf;
         memcpy(s->res_err, err, sizeof s->res_err);
         s->res_rep = rep;
         s->worker_busy = 0;
@@ -394,12 +420,31 @@ static void on_job_done(int fd, uint32_t events, void *data)
     }
     struct plh_msg_hdr req = s->req_hdr;
     int status = s->res_status;
+    int used_dmabuf = s->res_used_dmabuf;
     char err[128];
     memcpy(err, s->res_err, sizeof err);
     struct plh_enc_frame_reply rep = s->res_rep;
     int dead = s->client_dead;
     s->job_done = 0;
     pthread_mutex_unlock(&s->mu);
+
+    if (status == PLH_OK) {
+        g_stats.frames_encoded++;
+        if (used_dmabuf) g_stats.dmabuf_frames++;
+        else g_stats.shm_frames++;
+        g_stats.last_encode_ns = rep.encode_ns;
+        g_stats.last_upload_ns = rep.upload_ns;
+        g_stats.bytes_encoded += rep.size;
+        g_stats.codec = (uint32_t)s->p.codec;
+        g_stats.width = s->p.width;
+        g_stats.height = s->p.height;
+        g_stats.fps_num = s->p.fps_num;
+        g_stats.fps_den = s->p.fps_den;
+        g_stats.bitrate = s->cur_bitrate;
+        g_stats.flags = (s->p.hdr10 ? PLH_ENC_STATS_F_HDR10 : 0u) |
+                        (used_dmabuf ? PLH_ENC_STATS_F_DMABUF : 0u);
+        snprintf(g_stats.backend, sizeof g_stats.backend, "%s", plh_enc_backend_name(s->enc));
+    }
 
     if (dead) return;
     if (status == PLH_OK)
@@ -408,19 +453,30 @@ static void on_job_done(int fd, uint32_t events, void *data)
         plh_reply_error(s->client, &req, status, "%s", err);
 }
 
+static void do_stats(struct plh_client *c, const struct plh_msg_hdr *h)
+{
+    plh_reply(c, h, &g_stats, sizeof g_stats);
+}
+
 static void do_caps(struct plh_client *c, const struct plh_msg_hdr *h)
 {
     struct plh_enc_caps_reply r;
     memset(&r, 0, sizeof r);
-    /* AV1 is intentionally omitted until AV1 encoding is implemented. */
     r.codecs = (g_caps.h264 ? 1u << PLH_ENC_CODEC_H264 : 0) |
-               (g_caps.hevc ? 1u << PLH_ENC_CODEC_HEVC : 0);
+               (g_caps.hevc ? 1u << PLH_ENC_CODEC_HEVC : 0) |
+               (g_caps.av1  ? 1u << PLH_ENC_CODEC_AV1  : 0);
     r.h264_max_w = g_caps.h264_max_w; r.h264_max_h = g_caps.h264_max_h;
     r.hevc_max_w = g_caps.hevc_max_w; r.hevc_max_h = g_caps.hevc_max_h;
+    r.av1_max_w  = g_caps.av1_max_w;  r.av1_max_h  = g_caps.av1_max_h;
     r.input_formats = (1u << PLH_FMT_NV12);
     if (g_caps.rgb_input)
         r.input_formats |= (1u << PLH_FMT_BGRA8) | (1u << PLH_FMT_BGRX8) |
                            (1u << PLH_FMT_RGBA8) | (1u << PLH_FMT_RGBX8);
+    if (g_caps.hdr10) {
+        r.input_formats |= (1u << PLH_FMT_P010);
+        if (g_caps.rgb_input)
+            r.input_formats |= (1u << PLH_FMT_RGBA10) | (1u << PLH_FMT_BGRA10);
+    }
     snprintf(r.backend, sizeof r.backend, "%s", g_caps.name);
     snprintf(r.device, sizeof r.device, "%s", g_caps.device);
     plh_reply(c, h, &r, sizeof r);
@@ -442,7 +498,8 @@ static void do_open(struct plh_client *c, const struct plh_msg_hdr *h, const str
     for (int i = 0; i < MAX_SESSIONS; i++) if (!ec->s[i]) { idx = i; break; }
     if (idx < 0) { plh_reply_error(c, h, PLH_E_BUSY, "too many encode sessions"); return; }
 
-    if (o->codec != PLH_ENC_CODEC_H264 && o->codec != PLH_ENC_CODEC_HEVC) {
+    if (o->codec != PLH_ENC_CODEC_H264 && o->codec != PLH_ENC_CODEC_HEVC &&
+        o->codec != PLH_ENC_CODEC_AV1) {
         plh_reply_error(c, h, PLH_E_INVAL, "unsupported codec %u", o->codec);
         return;
     }
@@ -474,7 +531,8 @@ static void do_open(struct plh_client *c, const struct plh_msg_hdr *h, const str
     s->extradata_len = -1;
 
     plh_enc_params *p = &s->p;
-    p->codec = o->codec == PLH_ENC_CODEC_HEVC ? PLH_CODEC_HEVC : PLH_CODEC_H264;
+    p->codec = o->codec == PLH_ENC_CODEC_HEVC ? PLH_CODEC_HEVC :
+               o->codec == PLH_ENC_CODEC_AV1  ? PLH_CODEC_AV1  : PLH_CODEC_H264;
     p->profile = (int)o->profile;
     p->width = o->width; p->height = o->height;
     p->fps_num = o->fps_num ? o->fps_num : 60; p->fps_den = o->fps_den ? o->fps_den : 1;
@@ -484,6 +542,11 @@ static void do_open(struct plh_client *c, const struct plh_msg_hdr *h, const str
     p->idr_period = o->idr_period;
     p->quality = o->quality;
     p->full_range = (int)o->full_range;
+    p->hdr10 = ((o->flags & PLH_ENC_OPEN_F_HDR10) != 0) ||
+               o->profile == PLH_PROFILE_HEVC_MAIN10 ||
+               o->in_format == PLH_FMT_P010 ||
+               o->in_format == PLH_FMT_RGBA10 ||
+               o->in_format == PLH_FMT_BGRA10;
 
     char err[256];
     s->enc = plh_enc_create(enc_configured_backend(), NULL, p, err, sizeof err);
@@ -497,19 +560,20 @@ static void do_open(struct plh_client *c, const struct plh_msg_hdr *h, const str
 
     s->in_format = o->in_format;
     s->in_slot_count = o->in_slot_count ? (o->in_slot_count > 4 ? 4 : o->in_slot_count) : 2;
-    uint32_t bpp = o->in_format == PLH_FMT_NV12 ? 1 : 4;
-    s->in_stride = (o->width * bpp + 255) & ~255u;
+    uint32_t bpp = o->in_format == PLH_FMT_NV12 ? 1u : o->in_format == PLH_FMT_P010 ? 2u : 4u;
+    s->in_stride = (o->width * bpp + 255u) & ~255u;
     uint64_t slot = (uint64_t)s->in_stride * o->height;
-    if (o->in_format == PLH_FMT_NV12) slot += (uint64_t)s->in_stride * ((o->height + 1u) / 2u);
+    if (is_semiplanar(o->in_format)) slot += (uint64_t)s->in_stride * ((o->height + 1u) / 2u);
     /* a slot can also receive BGRA at this size (texture readback) */
-    uint64_t slot_rgb = (uint64_t)((o->width * 4 + 255) & ~255u) * o->height;
+    uint64_t slot_rgb = (uint64_t)((o->width * 4u + 255u) & ~255u) * o->height;
     if (slot_rgb > slot) slot = slot_rgb;
     s->in_slot_size = (slot + 4095) & ~4095ull;
     s->in_offset = 4096;
     s->out_offset = s->in_offset + s->in_slot_size * s->in_slot_count;
     uint64_t aw = (o->width + 15u) & ~15u;
     uint64_t ah = (o->height + 15u) & ~15u;
-    s->out_size = ((aw * ah * 3 / 2 + 65536) + 4095) & ~4095ull;
+    uint64_t out_raw = p->hdr10 ? (aw * ah * 2 + 65536) : (aw * ah * 3 / 2 + 65536);
+    s->out_size = (out_raw + 4095) & ~4095ull;
     if (plh_shm_create(&s->shm, "enc", s->out_offset + s->out_size) < 0) {
         destroy_session(s);
         plh_reply_error(c, h, PLH_E_IO, "shm");
@@ -559,6 +623,17 @@ static void do_open(struct plh_client *c, const struct plh_msg_hdr *h, const str
     }
     s->worker_started = 1;
     ec->s[idx] = s;
+    s->active_counted = 1;
+
+    g_stats.active_sessions++;
+    g_stats.codec = o->codec;
+    g_stats.width = p->width;
+    g_stats.height = p->height;
+    g_stats.fps_num = p->fps_num;
+    g_stats.fps_den = p->fps_den;
+    g_stats.bitrate = s->cur_bitrate;
+    g_stats.flags = p->hdr10 ? PLH_ENC_STATS_F_HDR10 : 0u;
+    snprintf(g_stats.backend, sizeof g_stats.backend, "%s", plh_enc_backend_name(s->enc));
 
     struct plh_enc_open_reply r;
     memset(&r, 0, sizeof r);
@@ -572,8 +647,10 @@ static void do_open(struct plh_client *c, const struct plh_msg_hdr *h, const str
     r.shm_size = s->shm.size;
     snprintf(r.shm_name, sizeof r.shm_name, "%s", s->shm.name);
     snprintf(r.backend, sizeof r.backend, "%s", plh_enc_backend_name(s->enc));
-    PLH_INFO(MOD, "session %u: %s %ux%u @%u/%u rc=%u %u bit/s, input fmt %u, client %u",
-             s->id, p->codec == PLH_CODEC_HEVC ? "hevc" : "h264", p->width, p->height,
+    const char *cname = p->codec == PLH_CODEC_HEVC ? "hevc" :
+                        p->codec == PLH_CODEC_AV1  ? "av1"  : "h264";
+    PLH_INFO(MOD, "session %u: %s%s %ux%u @%u/%u rc=%u %u bit/s, input fmt %u, client %u",
+             s->id, cname, p->hdr10 ? "-hdr10" : "", p->width, p->height,
              p->fps_num, p->fps_den, o->rc, p->bitrate, o->in_format, plh_client_id(c));
     plh_reply(c, h, &r, sizeof r);
 }
@@ -591,14 +668,16 @@ static void do_frame(struct plh_client *c, const struct plh_msg_hdr *h, const st
             return;
         }
         uint32_t fourcc = drm_of(f->format);
-        int nv12 = f->format == PLH_FMT_NV12;
-        uint32_t min_stride = nv12 ? ((f->width + 1u) & ~1u) : f->width * 4u;
+        int semiplanar = is_semiplanar(f->format);
+        uint32_t min_stride = f->format == PLH_FMT_NV12 ? ((f->width + 1u) & ~1u) :
+                              f->format == PLH_FMT_P010 ? (((f->width + 1u) & ~1u) * 2u) :
+                                                          f->width * 4u;
         if (!fourcc || f->stride < min_stride || (uint64_t)f->stride > UINT64_MAX / f->height) {
             plh_reply_error(c, h, PLH_E_INVAL, "invalid format or stride");
             return;
         }
         uint64_t y_size = (uint64_t)f->stride * f->height;
-        if (nv12) {
+        if (semiplanar) {
             uint64_t uv_rows = ((uint64_t)f->height + 1u) / 2u;
             uint64_t uv_size = (uint64_t)f->stride * uv_rows;
             if (f->uv_offset < y_size || f->uv_offset > s->in_slot_size ||
@@ -690,6 +769,10 @@ static void apply_reconfig_req(struct plh_client *c, const struct plh_msg_hdr *h
             s->cur_bitrate = new_br;
             s->cur_peak_bitrate = new_peak;
         }
+        if (flags & PLH_ENC_RECFG_FPS) {
+            s->p.fps_num = fps_num;
+            s->p.fps_den = fps_den;
+        }
         if (flags & (PLH_ENC_RECFG_FPS | PLH_ENC_RECFG_QP))
             s->extradata_len = plh_enc_get_extradata(s->enc, s->extradata, sizeof s->extradata);
         pthread_mutex_unlock(&s->mu);
@@ -705,12 +788,20 @@ static void apply_reconfig_req(struct plh_client *c, const struct plh_msg_hdr *h
         if (flags & PLH_ENC_RECFG_FPS) {
             s->recfg_fps_n = fps_num;
             s->recfg_fps_d = fps_den;
+            s->p.fps_num = fps_num;
+            s->p.fps_den = fps_den;
         }
         if (flags & PLH_ENC_RECFG_QP) {
             if (qp_i) s->recfg_qp_i = qp_i;
             if (qp_p) s->recfg_qp_p = qp_p;
         }
         pthread_mutex_unlock(&s->mu);
+    }
+    if (flags & PLH_ENC_RECFG_BITRATE)
+        g_stats.bitrate = new_br;
+    if (flags & PLH_ENC_RECFG_FPS) {
+        g_stats.fps_num = fps_num;
+        g_stats.fps_den = fps_den;
     }
     plh_reply(c, h, NULL, 0);
 }
@@ -776,6 +867,9 @@ static void handle(struct plh_client *c, const struct plh_msg_hdr *h, const void
         if (h->size < sizeof(struct plh_enc_session_ref)) break;
         do_extradata(c, h, p);
         return;
+    case PLH_MSG_ENC_STATS:
+        do_stats(c, h);
+        return;
     case PLH_MSG_ENC_CLOSE: {
         if (h->size < sizeof(struct plh_enc_session_ref)) break;
         const struct plh_enc_session_ref *r = p;
@@ -809,8 +903,14 @@ static int init(void)
         PLH_WARN(MOD, "no encoding backend available%s%s", be ? " for " : "", be ? be : "");
         return -1;
     }
-    PLH_INFO(MOD, "backend %s: %s (h264 %d max %ux%u, hevc %d max %ux%u)", g_caps.name, g_caps.device,
-             g_caps.h264, g_caps.h264_max_w, g_caps.h264_max_h, g_caps.hevc, g_caps.hevc_max_w, g_caps.hevc_max_h);
+    memset(&g_stats, 0, sizeof g_stats);
+    snprintf(g_stats.backend, sizeof g_stats.backend, "%s", g_caps.name);
+    PLH_INFO(MOD, "backend %s: %s (h264 %d max %ux%u, hevc %d max %ux%u, av1 %d max %ux%u, hdr10 %d)",
+             g_caps.name, g_caps.device,
+             g_caps.h264, g_caps.h264_max_w, g_caps.h264_max_h,
+             g_caps.hevc, g_caps.hevc_max_w, g_caps.hevc_max_h,
+             g_caps.av1, g_caps.av1_max_w, g_caps.av1_max_h,
+             g_caps.hdr10);
     return 0;
 }
 

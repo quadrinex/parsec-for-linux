@@ -61,6 +61,10 @@ plh_encoder *plh_enc_create(const char *backend, const char *device,
         if (err && errlen) snprintf(err, errlen, "invalid encoder parameters");
         return NULL;
     }
+    if (p->codec != PLH_CODEC_H264 && p->codec != PLH_CODEC_HEVC && p->codec != PLH_CODEC_AV1) {
+        if (err && errlen) snprintf(err, errlen, "unsupported codec: %d", (int)p->codec);
+        return NULL;
+    }
     if (backend && strcmp(backend, "auto")) {
         const struct plh_enc_backend *b = find(backend);
         if (!b) {

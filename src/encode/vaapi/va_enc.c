@@ -18,6 +18,10 @@
 #include <va/va_enc_h264.h>
 #include <va/va_enc_hevc.h>
 #include <va/va_vpp.h>
+#if VA_CHECK_VERSION(1, 16, 0)
+#define PLH_HAVE_VA_AV1_ENC 1
+#include <va/va_enc_av1.h>
+#endif
 #include <drm_fourcc.h>
 
 #include <fcntl.h>
@@ -31,6 +35,7 @@
 struct plh_surface {
     VASurfaceID id;
     int         rgb;      /* needs VPP */
+    int         is_10bit; /* P010 or 10-bit RGB */
     uint32_t    fourcc;
     uint32_t    va_fourcc;
     uint32_t    w, h;
@@ -46,10 +51,11 @@ typedef struct va_enc {
     VAConfigID  cfg, vpp_cfg;
     VAContextID ctx, vpp_ctx;
     VASurfaceID recon[NREF];
-    VASurfaceID nv12;          /* VPP target */
+    VASurfaceID nv12;          /* VPP target (NV12 for 8-bit, P010 for 10-bit) */
     VABufferID  coded;
     uint32_t    coded_size;
     uint32_t    aw, ah;        /* aligned sizes */
+    int         is_10bit;      /* 1 = 10-bit P010 recon/input (HEVC Main10 / AV1 10-bit) */
     /* GOP state */
     uint64_t    frame_index;
     uint32_t    frames_since_idr;
@@ -62,6 +68,13 @@ typedef struct va_enc {
     /* HEVC attributes */
     VAConfigAttribValEncHEVCFeatures   hevc_feat;
     VAConfigAttribValEncHEVCBlockSizes hevc_bs;
+#ifdef PLH_HAVE_VA_AV1_ENC
+    /* AV1 attributes */
+    VAConfigAttribValEncAV1     av1_feat;
+    VAConfigAttribValEncAV1Ext1 av1_ext1;
+    VAConfigAttribValEncAV1Ext2 av1_ext2;
+    uint32_t                    av1_packed_headers;
+#endif
     plh_hdr_cfg hdr;
     int         radeonsi;      /* quality_level = Mesa bit field */
     int         has_packed_picture;
@@ -143,9 +156,15 @@ static int va_query_caps(const char *device, plh_enc_caps *c)
         h264_ep = pick_enc_entry(d, VAProfileH264ConstrainedBaseline);
     }
     VAEntrypoint hevc_ep = pick_enc_entry(d, VAProfileHEVCMain);
+    VAEntrypoint hevc10_ep = pick_enc_entry(d, VAProfileHEVCMain10);
     c->h264 = h264_ep != 0;
     c->hevc = hevc_ep != 0;
-    c->av1  = pick_enc_entry(d, VAProfileAV1Profile0) != 0;
+    c->hdr10 = hevc10_ep != 0;
+#ifdef PLH_HAVE_VA_AV1_ENC
+    VAEntrypoint av1_ep = pick_enc_entry(d, VAProfileAV1Profile0);
+    c->av1  = av1_ep != 0;
+    if (c->av1) max_size(d, VAProfileAV1Profile0, av1_ep, &c->av1_max_w, &c->av1_max_h);
+#endif
     if (c->h264) max_size(d, h264_prof, h264_ep, &c->h264_max_w, &c->h264_max_h);
     if (c->hevc) max_size(d, VAProfileHEVCMain, hevc_ep, &c->hevc_max_w, &c->hevc_max_h);
     c->dmabuf_import = 1;
@@ -262,17 +281,40 @@ static plh_encoder *va_create(const char *device, const plh_enc_params *pin,
         e->radeonsi = vs && strstr(vs, "Mesa Gallium") && strstr(vs, "radeonsi");
     }
     if (p->codec == PLH_CODEC_H264) {
+        if (p->hdr10) {
+            plh_enc_seterr(&e->base, "vaapi: H.264 does not support 10-bit HDR10");
+            goto fail;
+        }
         if (!p->profile) p->profile = PLH_PROFILE_H264_HIGH;
         e->profile = p->profile == PLH_PROFILE_H264_CB ? VAProfileH264ConstrainedBaseline :
                      p->profile == PLH_PROFILE_H264_MAIN ? VAProfileH264Main : VAProfileH264High;
         e->aw = (p->width + 15) & ~15u;
         e->ah = (p->height + 15) & ~15u;
-    } else {
-        p->profile = PLH_PROFILE_HEVC_MAIN;
-        e->profile = VAProfileHEVCMain;
+    } else if (p->codec == PLH_CODEC_HEVC) {
+        int main10 = (p->hdr10 != 0 || p->profile == PLH_PROFILE_HEVC_MAIN10);
+        if (main10) {
+            p->hdr10 = 1;
+            p->profile = PLH_PROFILE_HEVC_MAIN10;
+            e->profile = VAProfileHEVCMain10;
+            e->is_10bit = 1;
+        } else {
+            p->profile = PLH_PROFILE_HEVC_MAIN;
+            e->profile = VAProfileHEVCMain;
+        }
         /* surfaces aligned to 16; coded size = visible size (multiple of 8) */
         e->aw = (p->width + 15) & ~15u;
         e->ah = (p->height + 15) & ~15u;
+#ifdef PLH_HAVE_VA_AV1_ENC
+    } else if (p->codec == PLH_CODEC_AV1) {
+        p->profile = PLH_PROFILE_AV1_MAIN;
+        e->profile = VAProfileAV1Profile0;
+        e->is_10bit = (p->hdr10 != 0);
+        e->aw = (p->width + 63) & ~63u;
+        e->ah = (p->height + 63) & ~63u;
+#endif
+    } else {
+        plh_enc_seterr(&e->base, "vaapi: codec %d not supported", (int)p->codec);
+        goto fail;
     }
     e->ep = pick_enc_entry(e->dpy, e->profile);
     if (!e->ep) {
@@ -287,15 +329,37 @@ static plh_encoder *va_create(const char *device, const plh_enc_params *pin,
         goto fail;
     }
 
+    uint32_t rt_fmt = e->is_10bit ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420;
     VAConfigAttrib at[5] = {
-        { .type = VAConfigAttribRTFormat, .value = VA_RT_FORMAT_YUV420 },
+        { .type = VAConfigAttribRTFormat, .value = rt_fmt },
         { .type = VAConfigAttribRateControl,
           .value = p->rc == PLH_RC_CBR ? VA_RC_CBR : p->rc == PLH_RC_VBR ? VA_RC_VBR : VA_RC_CQP },
         { .type = VAConfigAttribEncHEVCFeatures },
         { .type = VAConfigAttribEncHEVCBlockSizes },
         { .type = VAConfigAttribEncPackedHeaders },
     };
-    {
+    int nat = 2;
+    if (p->codec == PLH_CODEC_AV1) {
+#ifdef PLH_HAVE_VA_AV1_ENC
+        VAConfigAttrib q = { .type = VAConfigAttribEncPackedHeaders };
+        vaGetConfigAttributes(e->dpy, e->profile, e->ep, &q, 1);
+        uint32_t avail = (q.value != VA_ATTRIB_NOT_SUPPORTED) ? q.value : 0u;
+        uint32_t want = avail & (VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_PICTURE);
+        e->av1_packed_headers = want;
+        if (want) {
+            at[nat++] = (VAConfigAttrib){ .type = VAConfigAttribEncPackedHeaders, .value = want };
+        }
+        VAConfigAttrib aq[3] = {
+            { .type = VAConfigAttribEncAV1 },
+            { .type = VAConfigAttribEncAV1Ext1 },
+            { .type = VAConfigAttribEncAV1Ext2 },
+        };
+        vaGetConfigAttributes(e->dpy, e->profile, e->ep, aq, 3);
+        e->av1_feat.value = aq[0].value != VA_ATTRIB_NOT_SUPPORTED ? aq[0].value : 0;
+        e->av1_ext1.value = aq[1].value != VA_ATTRIB_NOT_SUPPORTED ? aq[1].value : 0;
+        e->av1_ext2.value = aq[2].value != VA_ATTRIB_NOT_SUPPORTED ? aq[2].value : 0;
+#endif
+    } else {
         VAConfigAttrib q = at[4];
         vaGetConfigAttributes(e->dpy, e->profile, e->ep, &q, 1);
         uint32_t want = VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_SLICE;
@@ -307,25 +371,33 @@ static plh_encoder *va_create(const char *device, const plh_enc_params *pin,
             want |= VA_ENC_PACKED_HEADER_PICTURE;
             e->has_packed_picture = 1;
         }
-        at[2] = (VAConfigAttrib){ .type = VAConfigAttribEncPackedHeaders, .value = want };
-    }
-    int nat = 3;
-    if (p->codec == PLH_CODEC_HEVC) {
-        VAConfigAttrib q[2] = { { .type = VAConfigAttribEncHEVCFeatures },
-                                { .type = VAConfigAttribEncHEVCBlockSizes } };
-        vaGetConfigAttributes(e->dpy, e->profile, e->ep, q, 2);
-        e->hevc_feat.value = q[0].value != VA_ATTRIB_NOT_SUPPORTED ? q[0].value : 0;
-        e->hevc_bs.value   = q[1].value != VA_ATTRIB_NOT_SUPPORTED ? q[1].value : 0;
+        at[nat++] = (VAConfigAttrib){ .type = VAConfigAttribEncPackedHeaders, .value = want };
+        if (p->codec == PLH_CODEC_HEVC) {
+            VAConfigAttrib hq[2] = { { .type = VAConfigAttribEncHEVCFeatures },
+                                     { .type = VAConfigAttribEncHEVCBlockSizes } };
+            vaGetConfigAttributes(e->dpy, e->profile, e->ep, hq, 2);
+            e->hevc_feat.value = hq[0].value != VA_ATTRIB_NOT_SUPPORTED ? hq[0].value : 0;
+            e->hevc_bs.value   = hq[1].value != VA_ATTRIB_NOT_SUPPORTED ? hq[1].value : 0;
+        }
     }
     VACHK(e, vaCreateConfig(e->dpy, e->profile, e->ep, at, nat, &e->cfg));
 
     VASurfaceID tmp[NREF + 1];
-    VACHK(e, vaCreateSurfaces(e->dpy, VA_RT_FORMAT_YUV420, e->aw, e->ah, tmp, NREF + 1, NULL, 0));
+    if (e->is_10bit) {
+        VASurfaceAttrib sa = {
+            .type = VASurfaceAttribPixelFormat,
+            .flags = VA_SURFACE_ATTRIB_SETTABLE,
+            .value = { .type = VAGenericValueTypeInteger, .value.i = (int)VA_FOURCC_P010 },
+        };
+        VACHK(e, vaCreateSurfaces(e->dpy, rt_fmt, e->aw, e->ah, tmp, NREF + 1, &sa, 1));
+    } else {
+        VACHK(e, vaCreateSurfaces(e->dpy, rt_fmt, e->aw, e->ah, tmp, NREF + 1, NULL, 0));
+    }
     for (int i = 0; i < NREF; i++) e->recon[i] = tmp[i];
     e->nv12 = tmp[NREF];
     VACHK(e, vaCreateContext(e->dpy, e->cfg, (int)e->aw, (int)e->ah, VA_PROGRESSIVE,
                              e->recon, NREF, &e->ctx));
-    e->coded_size = e->aw * e->ah * 3 / 2 + 65536;
+    e->coded_size = e->is_10bit ? (e->aw * e->ah * 2 + 65536) : (e->aw * e->ah * 3 / 2 + 65536);
     VACHK(e, vaCreateBuffer(e->dpy, e->ctx, VAEncCodedBufferType, e->coded_size, 1, NULL, &e->coded));
 
     if (has_entry(e->dpy, VAProfileNone, VAEntrypointVideoProc)) {
@@ -343,6 +415,7 @@ static plh_encoder *va_create(const char *device, const plh_enc_params *pin,
         h->fps_num = p->fps_num;
         h->fps_den = p->fps_den;
         h->full_range = p->full_range;
+        h->hdr10 = e->is_10bit;
         h->init_qp = p->rc == PLH_RC_CQP ? (int)p->qp_i : 26;
         if (p->codec == PLH_CODEC_H264) {
             h->coded_w = e->aw;
@@ -350,7 +423,7 @@ static plh_encoder *va_create(const char *device, const plh_enc_params *pin,
             h->level_idc = h264_level(e->aw, e->ah, fps);
             h->cabac = p->profile != PLH_PROFILE_H264_CB;
             h->transform_8x8 = p->profile == PLH_PROFILE_H264_HIGH;
-        } else {
+        } else if (p->codec == PLH_CODEC_HEVC) {
             uint32_t log2_ctb = e->hevc_bs.value ? 3 + e->hevc_bs.bits.log2_max_coding_tree_block_size_minus3 : 5;
             h->log2_min_cb_minus3 = e->hevc_bs.value ? e->hevc_bs.bits.log2_min_luma_coding_block_size_minus3 : 0;
             uint32_t mincb = 1u << (h->log2_min_cb_minus3 + 3);
@@ -367,6 +440,9 @@ static plh_encoder *va_create(const char *device, const plh_enc_params *pin,
             h->sao = e->hevc_feat.value ? e->hevc_feat.bits.sao != 0 : 0;
             h->strong_intra = e->hevc_feat.value ? e->hevc_feat.bits.strong_intra_smoothing != 0 : 0;
             h->cu_qp_delta = p->rc != PLH_RC_CQP;
+        } else {
+            h->coded_w = e->aw;
+            h->coded_h = e->ah;
         }
     }
     e->params_dirty = 1;
@@ -380,16 +456,28 @@ fail:
 
 /* ---------- surfaces ---------- */
 
-static int drm_to_va(uint32_t f, uint32_t *vaf, uint32_t *rt, int *rgb)
+static int drm_to_va(uint32_t f, uint32_t *vaf, uint32_t *rt, int *rgb, int *is_10bit)
 {
     *rgb = 1;
+    *is_10bit = 0;
     *rt = VA_RT_FORMAT_RGB32;
     switch (f) {
     case DRM_FORMAT_XRGB8888: *vaf = VA_FOURCC_BGRX; return 0;
     case DRM_FORMAT_ARGB8888: *vaf = VA_FOURCC_BGRA; return 0;
     case DRM_FORMAT_XBGR8888: *vaf = VA_FOURCC_RGBX; return 0;
     case DRM_FORMAT_ABGR8888: *vaf = VA_FOURCC_RGBA; return 0;
-    case DRM_FORMAT_NV12: *vaf = VA_FOURCC_NV12; *rt = VA_RT_FORMAT_YUV420; *rgb = 0; return 0;
+    case DRM_FORMAT_NV12:
+        *vaf = VA_FOURCC_NV12; *rt = VA_RT_FORMAT_YUV420; *rgb = 0; return 0;
+    case DRM_FORMAT_P010:
+        *vaf = VA_FOURCC_P010; *rt = VA_RT_FORMAT_YUV420_10; *rgb = 0; *is_10bit = 1; return 0;
+    case DRM_FORMAT_ABGR2101010:
+        *vaf = VA_FOURCC_A2B10G10R10; *rt = VA_RT_FORMAT_RGB32_10; *is_10bit = 1; return 0;
+    case DRM_FORMAT_ARGB2101010:
+        *vaf = VA_FOURCC_A2R10G10B10; *rt = VA_RT_FORMAT_RGB32_10; *is_10bit = 1; return 0;
+    case DRM_FORMAT_XBGR2101010:
+        *vaf = VA_FOURCC_X2B10G10R10; *rt = VA_RT_FORMAT_RGB32_10; *is_10bit = 1; return 0;
+    case DRM_FORMAT_XRGB2101010:
+        *vaf = VA_FOURCC_X2R10G10B10; *rt = VA_RT_FORMAT_RGB32_10; *is_10bit = 1; return 0;
     }
     return -1;
 }
@@ -404,8 +492,8 @@ static plh_surface *va_import(plh_encoder *pe, const plh_dmabuf *b)
         return NULL;
     }
     uint32_t vaf, rt;
-    int rgb;
-    if (drm_to_va(b->drm_fourcc, &vaf, &rt, &rgb)) {
+    int rgb, is_10bit;
+    if (drm_to_va(b->drm_fourcc, &vaf, &rt, &rgb, &is_10bit)) {
         plh_enc_seterr(pe, "vaapi: DRM format 0x%08x not supported", b->drm_fourcc);
         return NULL;
     }
@@ -453,6 +541,7 @@ static plh_surface *va_import(plh_encoder *pe, const plh_dmabuf *b)
         return NULL;
     }
     s->rgb = rgb;
+    s->is_10bit = is_10bit;
     s->fourcc = b->drm_fourcc;
     s->va_fourcc = vaf;
     s->w = b->width;
@@ -464,8 +553,8 @@ static plh_surface *va_alloc_surface(plh_encoder *pe, uint32_t f)
 {
     va_enc *e = E(pe);
     uint32_t vaf, rt;
-    int rgb;
-    if (drm_to_va(f, &vaf, &rt, &rgb)) {
+    int rgb, is_10bit;
+    if (drm_to_va(f, &vaf, &rt, &rgb, &is_10bit)) {
         plh_enc_seterr(pe, "vaapi: DRM format 0x%08x not supported", f);
         return NULL;
     }
@@ -480,6 +569,7 @@ static plh_surface *va_alloc_surface(plh_encoder *pe, uint32_t f)
         return NULL;
     }
     s->rgb = rgb;
+    s->is_10bit = is_10bit;
     s->fourcc = f;
     s->va_fourcc = vaf;
     s->w = e->p.width;
@@ -507,8 +597,8 @@ static int va_upload(plh_encoder *pe, plh_surface *s, const void *const pl[2],
                      const uint32_t st[2])
 {
     va_enc *e = E(pe);
-    uint32_t bpp = s->rgb ? 4 : 1;
-    uint32_t uv_w = (s->w + 1u) & ~1u;
+    uint32_t bpp = s->rgb ? 4u : (s->is_10bit ? 2u : 1u);
+    uint32_t uv_w = ((s->w + 1u) & ~1u) * (s->is_10bit ? 2u : 1u);
     uint32_t uv_h = (s->h + 1u) / 2u;
     if (!pl[0] || st[0] < s->w * bpp || (!s->rgb && (!pl[1] || st[1] < uv_w))) {
         plh_enc_seterr(pe, "vaapi: invalid upload plane or stride");
@@ -779,7 +869,7 @@ static int build_hevc(va_enc *e, buflist *bl, int idr, uint32_t fsi)
     if (idr) {
         VAEncSequenceParameterBufferHEVC sq;
         memset(&sq, 0, sizeof sq);
-        sq.general_profile_idc = 1;
+        sq.general_profile_idc = e->is_10bit ? 2 : 1;
         sq.general_level_idc = (uint8_t)hevc_level(pw, ph, fps);
         sq.general_tier_flag = 0;
         sq.intra_period = p->idr_period;
@@ -789,6 +879,8 @@ static int build_hevc(va_enc *e, buflist *bl, int idr, uint32_t fsi)
         sq.pic_width_in_luma_samples = (uint16_t)pw;
         sq.pic_height_in_luma_samples = (uint16_t)ph;
         sq.seq_fields.bits.chroma_format_idc = 1;
+        sq.seq_fields.bits.bit_depth_luma_minus8 = e->is_10bit ? 2 : 0;
+        sq.seq_fields.bits.bit_depth_chroma_minus8 = e->is_10bit ? 2 : 0;
         sq.seq_fields.bits.amp_enabled_flag = e->hevc_feat.value ? e->hevc_feat.bits.amp != 0 : 1;
         sq.seq_fields.bits.sample_adaptive_offset_enabled_flag = sao;
         sq.seq_fields.bits.strong_intra_smoothing_enabled_flag =
@@ -877,10 +969,315 @@ static int build_hevc(va_enc *e, buflist *bl, int idr, uint32_t fsi)
     return 0;
 }
 
+#ifdef PLH_HAVE_VA_AV1_ENC
+typedef struct { uint8_t b[256]; size_t bits; int ovf; } av1_bw;
+
+static void av1_put(av1_bw *w, uint64_t v, int n)
+{
+    for (int i = n - 1; i >= 0; i--) {
+        if (w->bits >= sizeof w->b * 8) { w->ovf = 1; return; }
+        size_t byte = w->bits >> 3;
+        if ((w->bits & 7) == 0) w->b[byte] = 0;
+        if ((v >> i) & 1u) w->b[byte] |= (uint8_t)(0x80 >> (w->bits & 7));
+        w->bits++;
+    }
+}
+
+static void av1_trailing(av1_bw *w)
+{
+    av1_put(w, 1, 1);
+    while (w->bits & 7) av1_put(w, 0, 1);
+}
+
+static uint8_t av1_level(uint32_t w, uint32_t h, double fps)
+{
+    static const struct { uint8_t idx; uint64_t ps; double sr; } t[] = {
+        { 0,   147456,    4423680.0 },
+        { 4,   665856,   19975680.0 },
+        { 8,  2359296,   70778880.0 },
+        { 9,  2359296,  141557760.0 },
+        { 12, 8912896,  267386880.0 },
+        { 13, 8912896,  534773760.0 },
+        { 14, 8912896, 1069547520.0 },
+        { 16, 35651584, 1069547520.0 },
+        { 17, 35651584, 2139095040.0 },
+        { 18, 35651584, 4278190080.0 },
+    };
+    uint64_t ps = (uint64_t)w * h;
+    double sr = ps * fps;
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++)
+        if (ps <= t[i].ps && sr <= t[i].sr) return t[i].idx;
+    return 18;
+}
+
+static int av1_bits_needed(uint32_t v)
+{
+    int n = 1;
+    while (n < 16 && (v >> n)) n++;
+    return n;
+}
+
+static size_t av1_pack_seq_obu(const va_enc *e, uint8_t *out, size_t cap)
+{
+    const plh_enc_params *p = &e->p;
+    double fps = (double)p->fps_num / p->fps_den;
+    uint8_t lvl = av1_level(p->width, p->height, fps);
+    int wb = av1_bits_needed(p->width - 1);
+    int hb = av1_bits_needed(p->height - 1);
+
+    av1_bw w;
+    memset(&w, 0, sizeof w);
+    av1_put(&w, 0, 3);                      /* seq_profile = Main (0) */
+    av1_put(&w, 0, 1);                      /* still_picture = 0 */
+    av1_put(&w, 0, 1);                      /* reduced_still_picture_header = 0 */
+    av1_put(&w, 0, 1);                      /* timing_info_present_flag = 0 */
+    av1_put(&w, 0, 1);                      /* initial_display_delay_present_flag = 0 */
+    av1_put(&w, 0, 5);                      /* operating_points_cnt_minus_1 = 0 */
+    av1_put(&w, 0, 12);                     /* operating_point_idc[0] = 0 */
+    av1_put(&w, lvl, 5);                    /* seq_level_idx[0] */
+    if (lvl > 7) av1_put(&w, 0, 1);         /* seq_tier[0] = 0 */
+    av1_put(&w, (uint64_t)(wb - 1), 4);     /* frame_width_bits_minus_1 */
+    av1_put(&w, (uint64_t)(hb - 1), 4);     /* frame_height_bits_minus_1 */
+    av1_put(&w, p->width - 1, wb);          /* max_frame_width_minus_1 */
+    av1_put(&w, p->height - 1, hb);         /* max_frame_height_minus_1 */
+    av1_put(&w, 0, 1);                      /* frame_id_numbers_present_flag = 0 */
+    av1_put(&w, 0, 1);                      /* use_128x128_superblock = 0 (64x64) */
+    av1_put(&w, 0, 1);                      /* enable_filter_intra = 0 */
+    av1_put(&w, 0, 1);                      /* enable_intra_edge_filter = 0 */
+    av1_put(&w, 0, 1);                      /* enable_interintra_compound = 0 */
+    av1_put(&w, 0, 1);                      /* enable_masked_compound = 0 */
+    av1_put(&w, 0, 1);                      /* enable_warped_motion = 0 */
+    av1_put(&w, 0, 1);                      /* enable_dual_filter = 0 */
+    av1_put(&w, 1, 1);                      /* enable_order_hint = 1 */
+    av1_put(&w, 0, 1);                      /* enable_jnt_comp = 0 */
+    av1_put(&w, 0, 1);                      /* enable_ref_frame_mvs = 0 */
+    av1_put(&w, 0, 1);                      /* seq_choose_screen_content_tools = 0 */
+    av1_put(&w, 0, 1);                      /* seq_force_screen_content_tools = 0 */
+    av1_put(&w, 7, 3);                      /* order_hint_bits_minus_1 = 7 (8-bit) */
+    av1_put(&w, 0, 1);                      /* enable_superres = 0 */
+    av1_put(&w, 0, 1);                      /* enable_cdef = 0 */
+    av1_put(&w, 0, 1);                      /* enable_restoration = 0 */
+    /* color_config() */
+    av1_put(&w, e->is_10bit ? 1u : 0u, 1);  /* high_bitdepth */
+    av1_put(&w, 0, 1);                      /* mono_chrome = 0 */
+    av1_put(&w, 1, 1);                      /* color_description_present_flag = 1 */
+    av1_put(&w, e->is_10bit ? 9u : 1u, 8);  /* color_primaries (BT.2020 / BT.709) */
+    av1_put(&w, e->is_10bit ? 16u : 1u, 8); /* transfer_characteristics (PQ / BT.709) */
+    av1_put(&w, e->is_10bit ? 9u : 1u, 8);  /* matrix_coefficients (BT.2020 NCL / BT.709) */
+    av1_put(&w, p->full_range ? 1u : 0u, 1);/* color_range */
+    av1_put(&w, 0, 2);                      /* chroma_sample_position = UNKNOWN */
+    av1_put(&w, 0, 1);                      /* separate_uv_delta_q = 0 */
+    av1_put(&w, 0, 1);                      /* film_grain_params_present = 0 */
+    av1_trailing(&w);
+
+    size_t plen = w.bits / 8;
+    if (w.ovf || plen == 0 || plen >= 128 || cap < plen + 2) return 0;
+    out[0] = 0x0au; /* OBU_SEQUENCE_HEADER (1) | obu_has_size_field (1) */
+    out[1] = (uint8_t)plen;
+    memcpy(out + 2, w.b, plen);
+    return plen + 2;
+}
+
+static size_t av1_pack_frame_hdr_obu(const va_enc *e, int idr, uint8_t order_hint,
+                                     uint8_t base_qindex, uint8_t lf_level,
+                                     uint32_t *bit_off_q, uint32_t *bit_off_lf,
+                                     uint32_t *hdr_bits, uint8_t *out, size_t cap)
+{
+    uint32_t obu_sz_bytes = e->av1_ext2.value ? (e->av1_ext2.bits.obu_size_bytes_minus1 + 1u) : 4u;
+    if (obu_sz_bytes < 1u) obu_sz_bytes = 1u;
+    if (obu_sz_bytes > 4u) obu_sz_bytes = 4u;
+    uint32_t prefix_bits = (1u + obu_sz_bytes) * 8u;
+
+    av1_bw w;
+    memset(&w, 0, sizeof w);
+    av1_put(&w, 0, 1);                                  /* show_existing_frame = 0 */
+    av1_put(&w, idr ? 0u : 1u, 2);                      /* frame_type: KEY=0, INTER=1 */
+    av1_put(&w, 1, 1);                                  /* show_frame = 1 */
+    if (!idr) av1_put(&w, 0, 1);                        /* error_resilient_mode = 0 */
+    av1_put(&w, 0, 1);                                  /* disable_cdf_update = 0 */
+    if (!idr) av1_put(&w, 0, 1);                        /* frame_size_override_flag = 0 */
+    av1_put(&w, order_hint, 8);                         /* order_hint (8 bits) */
+    if (!idr) {
+        av1_put(&w, 0, 3);                              /* primary_ref_frame = 0 (LAST_FRAME) */
+        av1_put(&w, 1u << e->cur, 8);                   /* refresh_frame_flags */
+        av1_put(&w, 0, 1);                              /* frame_refs_short_signaling = 0 */
+        for (int i = 0; i < 7; i++)
+            av1_put(&w, (uint64_t)(e->cur ^ 1), 3);     /* ref_frame_idx[0..6] */
+        av1_put(&w, 0, 1);                              /* allow_high_precision_mv = 0 */
+        av1_put(&w, 0, 1);                              /* is_filter_switchable = 0 */
+        av1_put(&w, 0, 2);                              /* interpolation_filter = EIGHTTAP */
+        av1_put(&w, 0, 1);                              /* is_motion_mode_switchable = 0 */
+    }
+    av1_put(&w, 0, 1);                                  /* disable_frame_end_update_cdf = 0 */
+    /* tile_info(): 1x1 single tile */
+    av1_put(&w, 1, 1);                                  /* uniform_tile_spacing_flag = 1 */
+    av1_put(&w, 0, 1);                                  /* increment_tile_cols_log2 = 0 */
+    av1_put(&w, 0, 1);                                  /* increment_tile_rows_log2 = 0 */
+    /* quantization_params() */
+    *bit_off_q = prefix_bits + (uint32_t)w.bits;
+    av1_put(&w, base_qindex, 8);                        /* base_q_idx */
+    av1_put(&w, 0, 1);                                  /* DeltaQYDc delta_coded = 0 */
+    av1_put(&w, 0, 1);                                  /* diff_uv_delta = 0 */
+    av1_put(&w, 0, 1);                                  /* DeltaQUDc delta_coded = 0 */
+    av1_put(&w, 0, 1);                                  /* DeltaQUAc delta_coded = 0 */
+    av1_put(&w, 0, 1);                                  /* using_qmatrix = 0 */
+    /* segmentation_params() */
+    av1_put(&w, 0, 1);                                  /* segmentation_enabled = 0 */
+    /* delta_q_params() */
+    if (base_qindex > 0) av1_put(&w, 0, 1);             /* delta_q_present = 0 */
+    /* loop_filter_params() */
+    *bit_off_lf = prefix_bits + (uint32_t)w.bits;
+    av1_put(&w, lf_level, 6);                           /* loop_filter_level[0] */
+    av1_put(&w, lf_level, 6);                           /* loop_filter_level[1] */
+    if (lf_level > 0) {
+        av1_put(&w, lf_level, 6);                       /* loop_filter_level[2] */
+        av1_put(&w, lf_level, 6);                       /* loop_filter_level[3] */
+    }
+    av1_put(&w, 0, 3);                                  /* loop_filter_sharpness = 0 */
+    av1_put(&w, 0, 1);                                  /* loop_filter_delta_enabled = 0 */
+    /* tx_mode */
+    if (base_qindex > 0) av1_put(&w, 0, 1);             /* tx_mode_select = 0 (TX_MODE_LARGEST) */
+    if (!idr) av1_put(&w, 0, 1);                        /* reference_select = 0 (SINGLE_REFERENCE) */
+    av1_put(&w, 1, 1);                                  /* reduced_tx_set = 1 */
+    if (!idr) av1_put(&w, 0, 7);                        /* global_motion_params: 7x is_global=0 */
+    av1_trailing(&w);
+
+    size_t plen = w.bits / 8;
+    if (w.ovf || plen == 0 || cap < 1u + obu_sz_bytes + plen) return 0;
+    out[0] = 0x1au; /* OBU_FRAME_HEADER (3) | obu_has_size_field (1) */
+    for (uint32_t i = 0; i < obu_sz_bytes; i++) {
+        uint8_t byte = (uint8_t)((plen >> (7u * i)) & 0x7fu);
+        if (i + 1u < obu_sz_bytes) byte |= 0x80u;
+        out[1u + i] = byte;
+    }
+    memcpy(out + 1u + obu_sz_bytes, w.b, plen);
+    *hdr_bits = (uint32_t)((1u + obu_sz_bytes + plen) * 8u);
+    return 1u + obu_sz_bytes + plen;
+}
+
+static int build_av1(va_enc *e, buflist *bl, int idr, uint32_t fsi)
+{
+    const plh_enc_params *p = &e->p;
+    double fps = (double)p->fps_num / p->fps_den;
+    uint8_t order_hint = (uint8_t)(fsi & 0xffu);
+    uint8_t base_q = 128;
+    if (p->rc == PLH_RC_CQP) {
+        uint32_t q = (idr ? p->qp_i : p->qp_p) * 5u;
+        base_q = (uint8_t)(q < 1u ? 1u : q > 255u ? 255u : q);
+    }
+    uint8_t lf_level = 10;
+
+    if (idr) {
+        VAEncSequenceParameterBufferAV1 sq;
+        memset(&sq, 0, sizeof sq);
+        sq.seq_profile = 0;
+        sq.seq_level_idx = av1_level(p->width, p->height, fps);
+        sq.seq_tier = 0;
+        sq.hierarchical_flag = 0;
+        sq.intra_period = p->idr_period;
+        sq.ip_period = 1;
+        sq.bits_per_second = p->rc == PLH_RC_CQP ? 0 : (p->rc == PLH_RC_VBR ? p->peak_bitrate : p->bitrate);
+        sq.seq_fields.bits.still_picture = 0;
+        sq.seq_fields.bits.use_128x128_superblock = 0;
+        sq.seq_fields.bits.enable_order_hint = 1;
+        sq.seq_fields.bits.enable_cdef = 0;
+        sq.seq_fields.bits.enable_restoration = 0;
+        sq.seq_fields.bits.bit_depth_minus8 = e->is_10bit ? 2 : 0;
+        sq.seq_fields.bits.subsampling_x = 1;
+        sq.seq_fields.bits.subsampling_y = 1;
+        sq.seq_fields.bits.mono_chrome = 0;
+        sq.order_hint_bits_minus_1 = 7;
+        if (add_buf(e, bl, VAEncSequenceParameterBufferType, sizeof sq, &sq)) return -1;
+    }
+    if (idr || e->params_dirty) {
+        if (add_rc_params(e, bl)) return -1;
+    }
+    if (idr && (e->av1_packed_headers & VA_ENC_PACKED_HEADER_SEQUENCE)) {
+        uint8_t sobu[256];
+        size_t n = av1_pack_seq_obu(e, sobu, sizeof sobu);
+        if (!n) { plh_enc_seterr(&e->base, "vaapi: AV1 sequence OBU failed"); return -1; }
+        VAEncPackedHeaderParameterBuffer ph = {
+            .type = VAEncPackedHeaderAV1_SPS,
+            .bit_length = (uint32_t)(n * 8u),
+            .has_emulation_bytes = 0,
+        };
+        if (add_buf(e, bl, VAEncPackedHeaderParameterBufferType, sizeof ph, &ph)) return -1;
+        if (add_buf(e, bl, VAEncPackedHeaderDataBufferType, n, sobu)) return -1;
+    }
+
+    uint32_t bit_off_q = 0, bit_off_lf = 0, hdr_bits = 0;
+    uint8_t fhobu[256];
+    size_t fhn = 0;
+    if (e->av1_packed_headers & VA_ENC_PACKED_HEADER_PICTURE) {
+        fhn = av1_pack_frame_hdr_obu(e, idr, order_hint, base_q, lf_level,
+                                     &bit_off_q, &bit_off_lf, &hdr_bits, fhobu, sizeof fhobu);
+        if (!fhn) { plh_enc_seterr(&e->base, "vaapi: AV1 frame header OBU failed"); return -1; }
+    }
+
+    VAEncPictureParameterBufferAV1 pp;
+    memset(&pp, 0, sizeof pp);
+    pp.frame_width_minus_1 = (uint16_t)(p->width - 1u);
+    pp.frame_height_minus_1 = (uint16_t)(p->height - 1u);
+    pp.reconstructed_frame = e->recon[e->cur];
+    pp.coded_buf = e->coded;
+    for (int i = 0; i < 8; i++) pp.reference_frames[i] = VA_INVALID_SURFACE;
+    if (!idr) {
+        pp.reference_frames[e->cur ^ 1] = e->recon[e->cur ^ 1];
+        for (int i = 0; i < 7; i++) pp.ref_frame_idx[i] = (uint8_t)(e->cur ^ 1);
+    }
+    pp.primary_ref_frame = idr ? 7 : 0;
+    pp.order_hint = order_hint;
+    pp.refresh_frame_flags = idr ? 0xffu : (uint8_t)(1u << e->cur);
+    if (!idr) pp.ref_frame_ctrl_l0.fields.search_idx0 = 1;
+    pp.picture_flags.bits.frame_type = idr ? 0 : 1;
+    pp.picture_flags.bits.reduced_tx_set = 1;
+    pp.num_tile_groups_minus1 = 0;
+    pp.filter_level[0] = lf_level;
+    pp.filter_level[1] = lf_level;
+    pp.filter_level_u = lf_level;
+    pp.filter_level_v = lf_level;
+    pp.superres_scale_denominator = 8;
+    pp.base_qindex = base_q;
+    pp.min_base_qindex = p->min_qp ? (uint8_t)(p->min_qp * 5u > 255u ? 255u : p->min_qp * 5u) : 1u;
+    pp.max_base_qindex = p->max_qp ? (uint8_t)(p->max_qp * 5u > 255u ? 255u : p->max_qp * 5u) : 255u;
+    pp.mode_control_flags.bits.tx_mode = 1;        /* TX_MODE_LARGEST */
+    pp.mode_control_flags.bits.reference_mode = 0; /* SINGLE_REFERENCE */
+    pp.tile_cols = 1;
+    pp.tile_rows = 1;
+    pp.width_in_sbs_minus_1[0] = (uint16_t)(((p->width + 63u) / 64u) - 1u);
+    pp.height_in_sbs_minus_1[0] = (uint16_t)(((p->height + 63u) / 64u) - 1u);
+    pp.tile_group_obu_hdr_info.bits.obu_has_size_field = 1;
+    if (fhn && p->rc != PLH_RC_CQP) {
+        pp.bit_offset_qindex = bit_off_q;
+        pp.bit_offset_loopfilter_params = bit_off_lf;
+        pp.byte_offset_frame_hdr_obu_size = 1;
+        pp.size_in_bits_frame_hdr_obu = hdr_bits;
+    }
+    if (add_buf(e, bl, VAEncPictureParameterBufferType, sizeof pp, &pp)) return -1;
+
+    if (fhn) {
+        VAEncPackedHeaderParameterBuffer ph = {
+            .type = VAEncPackedHeaderAV1_PPS,
+            .bit_length = hdr_bits,
+            .has_emulation_bytes = 0,
+        };
+        if (add_buf(e, bl, VAEncPackedHeaderParameterBufferType, sizeof ph, &ph)) return -1;
+        if (add_buf(e, bl, VAEncPackedHeaderDataBufferType, fhn, fhobu)) return -1;
+    }
+
+    VAEncTileGroupBufferAV1 tg;
+    memset(&tg, 0, sizeof tg);
+    tg.tg_start = 0;
+    tg.tg_end = 0;
+    if (add_buf(e, bl, VAEncSliceParameterBufferType, sizeof tg, &tg)) return -1;
+    return 0;
+}
+#endif
+
 static int run_vpp(va_enc *e, plh_surface *in)
 {
     if (e->vpp_ctx == VA_INVALID_ID) {
-        plh_enc_seterr(&e->base, "vaapi: no VideoProc to convert RGB->NV12");
+        plh_enc_seterr(&e->base, "vaapi: no VideoProc to convert input surface");
         return -1;
     }
     VAProcPipelineParameterBuffer pl;
@@ -891,9 +1288,10 @@ static int run_vpp(va_enc *e, plh_surface *in)
     pl.surface_region = &rin;
     pl.output_region = &rout;
     pl.output_background_color = 0xff000000;
-    pl.surface_color_standard = VAProcColorStandardBT709;
-    pl.output_color_standard = VAProcColorStandardBT709;
-    pl.input_color_properties.color_range = VA_SOURCE_RANGE_FULL;
+    pl.surface_color_standard = in->is_10bit ? VAProcColorStandardBT2020 : VAProcColorStandardBT709;
+    pl.output_color_standard = e->is_10bit ? VAProcColorStandardBT2020 : VAProcColorStandardBT709;
+    pl.input_color_properties.color_range = in->rgb ? VA_SOURCE_RANGE_FULL
+        : (e->p.full_range ? VA_SOURCE_RANGE_FULL : VA_SOURCE_RANGE_REDUCED);
     pl.output_color_properties.color_range = e->p.full_range ? VA_SOURCE_RANGE_FULL : VA_SOURCE_RANGE_REDUCED;
     VABufferID b = VA_INVALID_ID;
     int began = 0;
@@ -924,16 +1322,22 @@ static int va_encode(plh_encoder *pe, plh_surface *in, uint64_t pts, unsigned fl
     uint32_t fsi = idr ? 0 : e->frames_since_idr;
 
     VASurfaceID src = in->id;
-    if (in->rgb) {
+    if (in->rgb || in->is_10bit != e->is_10bit) {
         if (run_vpp(e, in)) return -1;
         src = e->nv12;
     } else if (in->w != e->p.width || in->h != e->p.height) {
-        plh_enc_seterr(pe, "vaapi: NV12 input %ux%u does not match encoder %ux%u",
+        plh_enc_seterr(pe, "vaapi: YUV input %ux%u does not match encoder %ux%u",
                        in->w, in->h, e->p.width, e->p.height);
         return -1;
     }
 
-    int r = e->p.codec == PLH_CODEC_H264 ? build_h264(e, &bl, src, idr, fsi) : build_hevc(e, &bl, idr, fsi);
+    int r;
+    if (e->p.codec == PLH_CODEC_H264) r = build_h264(e, &bl, src, idr, fsi);
+    else if (e->p.codec == PLH_CODEC_HEVC) r = build_hevc(e, &bl, idr, fsi);
+#ifdef PLH_HAVE_VA_AV1_ENC
+    else if (e->p.codec == PLH_CODEC_AV1) r = build_av1(e, &bl, idr, fsi);
+#endif
+    else { plh_enc_seterr(pe, "vaapi: unsupported codec"); r = -1; }
     if (r) goto fail;
 
     VACHK(e, vaBeginPicture(e->dpy, e->ctx, src));
@@ -1024,9 +1428,10 @@ static int va_set_fps(plh_encoder *pe, uint32_t fps_num, uint32_t fps_den)
     e->hdr.fps_num = fps_num;
     e->hdr.fps_den = fps_den;
     double fps = (double)fps_num / fps_den;
-    e->hdr.level_idc = e->p.codec == PLH_CODEC_H264
-        ? h264_level(e->aw, e->ah, fps)
-        : hevc_level(e->hdr.coded_w, e->hdr.coded_h, fps);
+    if (e->p.codec == PLH_CODEC_H264)
+        e->hdr.level_idc = h264_level(e->aw, e->ah, fps);
+    else if (e->p.codec == PLH_CODEC_HEVC)
+        e->hdr.level_idc = hevc_level(e->hdr.coded_w, e->hdr.coded_h, fps);
     if (e->p.rc != PLH_RC_CQP && e->vbv_auto) {
         uint64_t vbv = (uint64_t)e->p.bitrate * fps_den * 4 / fps_num;
         if (vbv < 1) vbv = 1;
@@ -1054,7 +1459,13 @@ static int va_get_extradata(plh_encoder *pe, uint8_t *buf, size_t cap)
 {
     va_enc *e = E(pe);
     uint8_t tmp[512];
-    size_t n = plh_hdr_sequence(&e->hdr, tmp, sizeof tmp);
+    size_t n = 0;
+#ifdef PLH_HAVE_VA_AV1_ENC
+    if (e->p.codec == PLH_CODEC_AV1)
+        n = av1_pack_seq_obu(e, tmp, sizeof tmp);
+    else
+#endif
+        n = plh_hdr_sequence(&e->hdr, tmp, sizeof tmp);
     if (!n) {
         plh_enc_seterr(pe, "vaapi: failed to generate extradata");
         return -1;

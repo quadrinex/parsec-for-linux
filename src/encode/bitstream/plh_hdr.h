@@ -17,6 +17,7 @@ typedef struct plh_hdr_cfg {
     uint32_t  coded_w, coded_h;  /* H.264: multiple of 16; HEVC: multiple of min CB */
     uint32_t  fps_num, fps_den;
     int       full_range;
+    int       hdr10;             /* 1 = HEVC Main10 + BT.2020 / SMPTE ST 2084 PQ */
     int       init_qp;
     /* H.264 */
     int       cabac, transform_8x8;

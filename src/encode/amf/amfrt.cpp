@@ -30,6 +30,7 @@
 #include "../third_party/amf/components/Component.h"
 #include "../third_party/amf/components/VideoEncoderVCE.h"
 #include "../third_party/amf/components/VideoEncoderHEVC.h"
+#include "../third_party/amf/components/VideoEncoderAV1.h"
 
 #include "../../bridge/client/plh_client.h"
 #include "../proto/plh_proto_encode.h"
@@ -254,17 +255,42 @@ struct Props {
         if (o) return AMFVariantCopy(o, &v); \
         return AMF_OK; }
 
+static bool amf_fmt_supported(AMF_SURFACE_FORMAT f)
+{
+    return f == AMF_SURFACE_NV12 || f == AMF_SURFACE_BGRA || f == AMF_SURFACE_RGBA ||
+           f == AMF_SURFACE_P010 || f == AMF_SURFACE_R10G10B10A2;
+}
+
+static bool amf_fmt_semiplanar(AMF_SURFACE_FORMAT f)
+{
+    return f == AMF_SURFACE_NV12 || f == AMF_SURFACE_P010;
+}
+
+static int amf_fmt_bpp(AMF_SURFACE_FORMAT f)
+{
+    if (f == AMF_SURFACE_NV12) return 1;
+    if (f == AMF_SURFACE_P010) return 2;
+    return 4;
+}
+
+static const char *codec_tag(uint32_t c)
+{
+    if (c == PLH_ENC_CODEC_HEVC) return "HEVC";
+    if (c == PLH_ENC_CODEC_AV1)  return "AV1";
+    return "AVC";
+}
+
 static bool calc_host_surface_size(AMF_SURFACE_FORMAT f, amf_int32 w, amf_int32 h,
                                    amf_int32 hp, amf_int32 vp, size_t *out_sz, size_t *out_uv_off)
 {
     if (w <= 0 || h <= 0 || vp < 0) return false;
-    int bpp = (f == AMF_SURFACE_NV12) ? 1 : 4;
+    int bpp = amf_fmt_bpp(f);
     if ((int64_t)w > INT32_MAX / bpp) return false;
     int64_t min_hp = (int64_t)w * bpp;
     if (hp < min_hp) return false;
     int64_t vh = vp ? (int64_t)vp : (int64_t)h;
     if (vh < h) return false;
-    uint64_t rows = (f == AMF_SURFACE_NV12)
+    uint64_t rows = amf_fmt_semiplanar(f)
         ? (uint64_t)vh + ((uint64_t)vh + 1u) / 2u
         : (uint64_t)vh;
     if ((uint64_t)hp > SIZE_MAX / rows) return false;
@@ -307,16 +333,16 @@ struct SurfaceImpl : AMFSurface {
     bool build_planes()
     {
         if (mem != AMF_MEMORY_HOST) return true;
-        int bpp = (fmt == AMF_SURFACE_NV12) ? 1 : 4;
+        int bpp = amf_fmt_bpp(fmt);
         if (w <= 0 || h <= 0 || (int64_t)w > INT32_MAX / bpp) return false;
         int hp = w * bpp;
         size_t sz = 0, uv_off = 0;
         if (!calc_host_surface_size(fmt, w, h, hp, 0, &sz, &uv_off)) return false;
         pitch = hp;
         host.assign(sz, 0);
-        if (fmt == AMF_SURFACE_NV12) {
-            planes.push_back(new PlaneImpl(AMF_PLANE_Y, host.data(), w, h, pitch, 1, h));
-            planes.push_back(new PlaneImpl(AMF_PLANE_UV, host.data() + uv_off, (w + 1) / 2, (h + 1) / 2, pitch, 2, (h + 1) / 2));
+        if (amf_fmt_semiplanar(fmt)) {
+            planes.push_back(new PlaneImpl(AMF_PLANE_Y, host.data(), w, h, pitch, bpp, h));
+            planes.push_back(new PlaneImpl(AMF_PLANE_UV, host.data() + uv_off, (w + 1) / 2, (h + 1) / 2, pitch, bpp * 2, (h + 1) / 2));
         } else {
             planes.push_back(new PlaneImpl(AMF_PLANE_PACKED, host.data(), w, h, pitch, 4, h));
         }
@@ -434,15 +460,17 @@ struct CapsImpl : AMFCaps {
     IOCapsImpl *in_caps = nullptr;
     IOCapsImpl *out_caps = nullptr;
 
-    CapsImpl(bool hevc, const struct plh_enc_caps_reply &cr)
+    CapsImpl(uint32_t codec, const struct plh_enc_caps_reply &cr)
     {
-        uint32_t codec_bit = hevc ? (1u << PLH_ENC_CODEC_HEVC) : (1u << PLH_ENC_CODEC_H264);
+        uint32_t codec_bit = 1u << codec;
         if (!(cr.codecs & codec_bit)) accel = AMF_ACCEL_NOT_SUPPORTED;
         else if (!strcmp(cr.backend, "software")) accel = AMF_ACCEL_SOFTWARE;
         else accel = AMF_ACCEL_HARDWARE;
 
-        uint32_t mw = hevc ? cr.hevc_max_w : cr.h264_max_w;
-        uint32_t mh = hevc ? cr.hevc_max_h : cr.h264_max_h;
+        uint32_t mw = codec == PLH_ENC_CODEC_HEVC ? cr.hevc_max_w :
+                      codec == PLH_ENC_CODEC_AV1  ? cr.av1_max_w  : cr.h264_max_w;
+        uint32_t mh = codec == PLH_ENC_CODEC_HEVC ? cr.hevc_max_h :
+                      codec == PLH_ENC_CODEC_AV1  ? cr.av1_max_h  : cr.h264_max_h;
         if (!mw) mw = 4096;
         if (!mh) mh = 4096;
 
@@ -450,6 +478,8 @@ struct CapsImpl : AMFCaps {
         fmts.emplace_back(AMF_SURFACE_NV12, true);
         if (cr.input_formats & (1u << PLH_FMT_BGRA8)) fmts.emplace_back(AMF_SURFACE_BGRA, true);
         if (cr.input_formats & (1u << PLH_FMT_RGBA8)) fmts.emplace_back(AMF_SURFACE_RGBA, true);
+        if (cr.input_formats & (1u << PLH_FMT_P010)) fmts.emplace_back(AMF_SURFACE_P010, true);
+        if (cr.input_formats & (1u << PLH_FMT_RGBA10)) fmts.emplace_back(AMF_SURFACE_R10G10B10A2, true);
 
         std::vector<std::pair<AMF_MEMORY_TYPE, amf_bool>> in_mems = {
             { AMF_MEMORY_DX11, true },
@@ -463,10 +493,12 @@ struct CapsImpl : AMFCaps {
         out_caps = new IOCapsImpl((amf_int32)mw, (amf_int32)mh, {}, out_mems);
 
         AMF_ACCELERATION_TYPE csc = (accel == AMF_ACCEL_HARDWARE) ? AMF_ACCEL_GPU : AMF_ACCEL_SOFTWARE;
-        if (hevc) {
+        if (codec == PLH_ENC_CODEC_HEVC) {
+            bool has_10bit = (cr.input_formats & (1u << PLH_FMT_P010)) != 0;
             props_.set(AMF_VIDEO_ENCODER_HEVC_CAP_MAX_BITRATE, make_i64(100000000));
             props_.set(AMF_VIDEO_ENCODER_HEVC_CAP_NUM_OF_STREAMS, make_i64(4));
-            props_.set(AMF_VIDEO_ENCODER_HEVC_CAP_MAX_PROFILE, make_i64(AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN));
+            props_.set(AMF_VIDEO_ENCODER_HEVC_CAP_MAX_PROFILE,
+                       make_i64(has_10bit ? AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN_10 : AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN));
             props_.set(AMF_VIDEO_ENCODER_HEVC_CAP_MAX_TIER, make_i64(AMF_VIDEO_ENCODER_HEVC_TIER_MAIN));
             props_.set(AMF_VIDEO_ENCODER_HEVC_CAP_MAX_LEVEL, make_i64(AMF_LEVEL_6_2));
             props_.set(AMF_VIDEO_ENCODER_HEVC_CAP_MIN_REFERENCE_FRAMES, make_i64(1));
@@ -474,6 +506,14 @@ struct CapsImpl : AMFCaps {
             props_.set(AMF_VIDEO_ENCODER_HEVC_CAP_MAX_TEMPORAL_LAYERS, make_i64(1));
             props_.set(AMF_VIDEO_ENCODER_HEVC_CAP_NUM_OF_HW_INSTANCES, make_i64(1));
             props_.set(AMF_VIDEO_ENCODER_HEVC_CAP_COLOR_CONVERSION, make_i64(csc));
+        } else if (codec == PLH_ENC_CODEC_AV1) {
+            props_.set(AMF_VIDEO_ENCODER_AV1_CAP_MAX_BITRATE, make_i64(100000000));
+            props_.set(AMF_VIDEO_ENCODER_AV1_CAP_MAX_PROFILE, make_i64(AMF_VIDEO_ENCODER_AV1_PROFILE_MAIN));
+            props_.set(AMF_VIDEO_ENCODER_AV1_CAP_MAX_LEVEL, make_i64(AMF_VIDEO_ENCODER_AV1_LEVEL_6_2));
+            props_.set(AMF_VIDEO_ENCODER_AV1_CAP_BFRAMES, make_bool(false));
+            props_.set(AMF_VIDEO_ENCODER_AV1_CAP_MAX_NUM_TEMPORAL_LAYERS, make_i64(1));
+            props_.set(AMF_VIDEO_ENCODER_AV1_CAP_NUM_OF_HW_INSTANCES, make_i64(1));
+            props_.set(AMF_VIDEO_ENCODER_AV1_CAP_COLOR_CONVERSION, make_i64(csc));
         } else {
             props_.set(AMF_VIDEO_ENCODER_CAP_MAX_BITRATE, make_i64(100000000));
             props_.set(AMF_VIDEO_ENCODER_CAP_NUM_OF_STREAMS, make_i64(4));
@@ -522,7 +562,7 @@ struct Context;
 struct Encoder : AMFComponent {
     AMF_REFCOUNT()
     AMF_PSX_IMPL()
-    Context *ctx; bool hevc; std::recursive_mutex mu;
+    Context *ctx; uint32_t codec; std::recursive_mutex mu;
     struct plh_conn *conn = nullptr; bool open = false, drained = false;
     uint32_t sid = 0; struct plh_enc_open_reply orp; struct plh_shm_map shm; bool shm_ok = false;
     int w = 0, h = 0; AMF_SURFACE_FORMAT fmt = AMF_SURFACE_UNKNOWN;
@@ -533,31 +573,35 @@ struct Encoder : AMFComponent {
     int stage_idx = 0;
     uint64_t nframes = 0;
 
-    Encoder(Context *c, bool hevc_);
+    Encoder(Context *c, uint32_t codec_);
     ~Encoder();
     AMF_RESULT OnSet(const wchar_t *n, const AMFVariantStruct &v)
     {
-        alog("%s SetProperty %s = %s", hevc ? "HEVC" : "AVC", W8(n).c_str(), vstr(&v).c_str());
+        alog("%s SetProperty %s = %s", codec_tag(codec), W8(n).c_str(), vstr(&v).c_str());
         AMF_RESULT r = props_.set(n, v);
         if (r == AMF_OK && n) apply_live(n, v);
         return r;
     }
     void apply_live(const wchar_t *n, const AMFVariantStruct &v);
-    /* read a property by "base" name (Hevc prefix removed) */
+    /* read a property by "base" name (Hevc / Av1 prefix handled) */
     bool geti(const wchar_t *base, int64_t *o)
     {
         std::wstring b = base;
-        if (hevc && props_.geti((L"Hevc" + b).c_str(), o)) return true;
+        if (codec == PLH_ENC_CODEC_HEVC && props_.geti((L"Hevc" + b).c_str(), o)) return true;
+        if (codec == PLH_ENC_CODEC_AV1  && props_.geti((L"Av1" + b).c_str(), o)) return true;
         if (props_.geti(b.c_str(), o)) return true;
-        if (!hevc && props_.geti((L"Hevc" + b).c_str(), o)) return true;
+        if (codec != PLH_ENC_CODEC_HEVC && props_.geti((L"Hevc" + b).c_str(), o)) return true;
+        if (codec != PLH_ENC_CODEC_AV1  && props_.geti((L"Av1" + b).c_str(), o)) return true;
         return false;
     }
     bool getv(const wchar_t *base, AMFVariantStruct *v)
     {
         std::wstring b = base;
-        if (hevc && props_.get((L"Hevc" + b).c_str(), v) == AMF_OK) return true;
+        if (codec == PLH_ENC_CODEC_HEVC && props_.get((L"Hevc" + b).c_str(), v) == AMF_OK) return true;
+        if (codec == PLH_ENC_CODEC_AV1  && props_.get((L"Av1" + b).c_str(), v) == AMF_OK) return true;
         if (props_.get(b.c_str(), v) == AMF_OK) return true;
-        if (!hevc && props_.get((L"Hevc" + b).c_str(), v) == AMF_OK) return true;
+        if (codec != PLH_ENC_CODEC_HEVC && props_.get((L"Hevc" + b).c_str(), v) == AMF_OK) return true;
+        if (codec != PLH_ENC_CODEC_AV1  && props_.get((L"Av1" + b).c_str(), v) == AMF_OK) return true;
         return false;
     }
 
@@ -665,7 +709,7 @@ struct Context : AMFContext3 {
         alog("AllocSurface type=%d fmt=%d %dx%d", (int)t, (int)f, w, h);
         if (!pp) return AMF_INVALID_POINTER;
         if (w <= 0 || h <= 0) return AMF_INVALID_ARG;
-        if (f != AMF_SURFACE_NV12 && f != AMF_SURFACE_BGRA && f != AMF_SURFACE_RGBA) return AMF_SURFACE_FORMAT_NOT_SUPPORTED;
+        if (!amf_fmt_supported(f)) return AMF_SURFACE_FORMAT_NOT_SUPPORTED;
         SurfaceImpl *s = new SurfaceImpl(t, f, w, h);
         if (t == AMF_MEMORY_HOST) {
             if (!s->build_planes()) { delete s; return AMF_INVALID_ARG; }
@@ -673,11 +717,17 @@ struct Context : AMFContext3 {
             std::lock_guard<std::recursive_mutex> l(dxmu);
             if (!dev) { delete s; return AMF_NOT_INITIALIZED; }
             D3D11_TEXTURE2D_DESC d{}; d.Width = (UINT)w; d.Height = (UINT)h; d.MipLevels = 1; d.ArraySize = 1; d.SampleDesc.Count = 1;
-            d.Format = f == AMF_SURFACE_NV12 ? DXGI_FORMAT_NV12 : f == AMF_SURFACE_BGRA ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+            switch (f) {
+            case AMF_SURFACE_NV12:        d.Format = DXGI_FORMAT_NV12; break;
+            case AMF_SURFACE_P010:        d.Format = DXGI_FORMAT_P010; break;
+            case AMF_SURFACE_BGRA:        d.Format = DXGI_FORMAT_B8G8R8A8_UNORM; break;
+            case AMF_SURFACE_R10G10B10A2: d.Format = DXGI_FORMAT_R10G10B10A2_UNORM; break;
+            default:                      d.Format = DXGI_FORMAT_R8G8B8A8_UNORM; break;
+            }
             d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
             HRESULT hr = dev->CreateTexture2D(&d, NULL, &s->tex);
             if (FAILED(hr)) { alog("AllocSurface DX11: CreateTexture2D 0x%lx", (unsigned long)hr); delete s; return AMF_DIRECTX_FAILED; }
-            s->planes.push_back(new PlaneImpl(AMF_PLANE_PACKED, s->tex, w, h, 0, f == AMF_SURFACE_NV12 ? 1 : 4, h));
+            s->planes.push_back(new PlaneImpl(AMF_PLANE_PACKED, s->tex, w, h, 0, amf_fmt_bpp(f), h));
         } else { delete s; return AMF_NOT_SUPPORTED; }
         *pp = s; return AMF_OK;
     }
@@ -691,16 +741,17 @@ struct Context : AMFContext3 {
     {
         alog("CreateSurfaceFromHostNative fmt=%d %dx%d pitch=%d vpitch=%d", (int)f, w, h, hp, vp);
         if (!pp || !data) return AMF_INVALID_POINTER;
-        if (f != AMF_SURFACE_NV12 && f != AMF_SURFACE_BGRA && f != AMF_SURFACE_RGBA) return AMF_SURFACE_FORMAT_NOT_SUPPORTED;
+        if (!amf_fmt_supported(f)) return AMF_SURFACE_FORMAT_NOT_SUPPORTED;
         size_t sz = 0, uv_off = 0;
         if (!calc_host_surface_size(f, w, h, hp, vp, &sz, &uv_off)) return AMF_INVALID_ARG;
         int vh = vp ? vp : h;
+        int bpp = amf_fmt_bpp(f);
         SurfaceImpl *s = new SurfaceImpl(AMF_MEMORY_HOST, f, w, h);
         s->pitch = hp;
         s->host.assign((uint8_t *)data, (uint8_t *)data + sz);
-        if (f == AMF_SURFACE_NV12) {
-            s->planes.push_back(new PlaneImpl(AMF_PLANE_Y, s->host.data(), w, h, hp, 1, vh));
-            s->planes.push_back(new PlaneImpl(AMF_PLANE_UV, s->host.data() + uv_off, (w + 1) / 2, (h + 1) / 2, hp, 2, (vh + 1) / 2));
+        if (amf_fmt_semiplanar(f)) {
+            s->planes.push_back(new PlaneImpl(AMF_PLANE_Y, s->host.data(), w, h, hp, bpp, vh));
+            s->planes.push_back(new PlaneImpl(AMF_PLANE_UV, s->host.data() + uv_off, (w + 1) / 2, (h + 1) / 2, hp, bpp * 2, (vh + 1) / 2));
         } else {
             s->planes.push_back(new PlaneImpl(AMF_PLANE_PACKED, s->host.data(), w, h, hp, 4, vh));
         }
@@ -715,6 +766,8 @@ struct Context : AMFContext3 {
         switch (d.Format) {
         case DXGI_FORMAT_NV12:
             f = AMF_SURFACE_NV12; break;
+        case DXGI_FORMAT_P010:
+            f = AMF_SURFACE_P010; break;
         case DXGI_FORMAT_B8G8R8A8_UNORM:
         case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
         case DXGI_FORMAT_B8G8R8X8_UNORM:
@@ -723,6 +776,8 @@ struct Context : AMFContext3 {
         case DXGI_FORMAT_R8G8B8A8_UNORM:
         case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
             f = AMF_SURFACE_RGBA; break;
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+            f = AMF_SURFACE_R10G10B10A2; break;
         default: break;
         }
         alog("CreateSurfaceFromDX11Native %ux%u dxgi=%d -> amf fmt %d", d.Width, d.Height, (int)d.Format, (int)f);
@@ -731,7 +786,7 @@ struct Context : AMFContext3 {
         SurfaceImpl *s = new SurfaceImpl(AMF_MEMORY_DX11, f, (int)d.Width, (int)d.Height);
         s->tex = tx; tx->AddRef();
         s->planes.push_back(new PlaneImpl(AMF_PLANE_PACKED, s->tex, (int)d.Width, (int)d.Height, 0,
-                                          f == AMF_SURFACE_NV12 ? 1 : 4, (int)d.Height));
+                                          amf_fmt_bpp(f), (int)d.Height));
         *pp = s; return AMF_OK;
     }
     AMF_RESULT AMF_STD_CALL CreateSurfaceFromOpenGLNative(AMF_SURFACE_FORMAT, amf_handle, AMFSurface **, AMFSurfaceObserver *) override NS()
@@ -763,7 +818,7 @@ struct Context : AMFContext3 {
 };
 
 /* ------------------------------------------------------------- Encoder: implementation */
-Encoder::Encoder(Context *c, bool hevc_) : ctx(c), hevc(hevc_) { memset(&orp, 0, sizeof orp); memset(&shm, 0, sizeof shm); ctx->Acquire(); }
+Encoder::Encoder(Context *c, uint32_t codec_) : ctx(c), codec(codec_) { memset(&orp, 0, sizeof orp); memset(&shm, 0, sizeof shm); ctx->Acquire(); }
 Encoder::~Encoder()
 {
     close_session();
@@ -795,9 +850,12 @@ AMF_RESULT Encoder::GetCaps(AMFCaps **pp)
         alog("GetCaps: ENC_CAPS failed st=%d status=%d", st, cr.status);
         return AMF_NO_DEVICE;
     }
-    *pp = new CapsImpl(hevc, cr);
-    alog("GetCaps(%s): backend=%s codecs=0x%x max=%ux%u", hevc ? "HEVC" : "AVC", cr.backend, cr.codecs,
-         hevc ? cr.hevc_max_w : cr.h264_max_w, hevc ? cr.hevc_max_h : cr.h264_max_h);
+    *pp = new CapsImpl(codec, cr);
+    uint32_t mw = codec == PLH_ENC_CODEC_HEVC ? cr.hevc_max_w :
+                  codec == PLH_ENC_CODEC_AV1  ? cr.av1_max_w  : cr.h264_max_w;
+    uint32_t mh = codec == PLH_ENC_CODEC_HEVC ? cr.hevc_max_h :
+                  codec == PLH_ENC_CODEC_AV1  ? cr.av1_max_h  : cr.h264_max_h;
+    alog("GetCaps(%s): backend=%s codecs=0x%x max=%ux%u", codec_tag(codec), cr.backend, cr.codecs, mw, mh);
     return AMF_OK;
 }
 
@@ -811,9 +869,9 @@ void Encoder::close_session()
     conn = nullptr; open = false; shm_ok = false;
 }
 
-static uint32_t rcmap(int64_t m, bool hevc)
+static uint32_t rcmap(int64_t m, uint32_t codec)
 {
-    if (hevc) {
+    if (codec == PLH_ENC_CODEC_HEVC) {
         switch (m) {
         case AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CONSTANT_QP:
             return PLH_ENC_RC_CQP;
@@ -824,6 +882,22 @@ static uint32_t rcmap(int64_t m, bool hevc)
         case AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR:
         case AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_QUALITY_VBR:
         case AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_HIGH_QUALITY_VBR:
+            return PLH_ENC_RC_VBR;
+        default:
+            return PLH_ENC_RC_CBR;
+        }
+    }
+    if (codec == PLH_ENC_CODEC_AV1) {
+        switch (m) {
+        case AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_CONSTANT_QP:
+            return PLH_ENC_RC_CQP;
+        case AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_CBR:
+        case AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_HIGH_QUALITY_CBR:
+            return PLH_ENC_RC_CBR;
+        case AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR:
+        case AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR:
+        case AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_QUALITY_VBR:
+        case AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_HIGH_QUALITY_VBR:
             return PLH_ENC_RC_VBR;
         default:
             return PLH_ENC_RC_CBR;
@@ -845,14 +919,23 @@ static uint32_t rcmap(int64_t m, bool hevc)
     }
 }
 
-static int32_t qmap(int64_t m, bool hevc)
+static int32_t qmap(int64_t m, uint32_t codec)
 {
-    if (hevc) {
+    if (codec == PLH_ENC_CODEC_HEVC) {
         switch (m) {
         case AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_SPEED:        return 0;
         case AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_BALANCED:     return 1;
         case AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_QUALITY:
         case AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_HIGH_QUALITY: return 2;
+        default: return -1;
+        }
+    }
+    if (codec == PLH_ENC_CODEC_AV1) {
+        switch (m) {
+        case AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_SPEED:        return 0;
+        case AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_BALANCED:     return 1;
+        case AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_QUALITY:
+        case AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_HIGH_QUALITY: return 2;
         default: return -1;
         }
     }
@@ -865,10 +948,14 @@ static int32_t qmap(int64_t m, bool hevc)
     }
 }
 
-static uint32_t profmap(int64_t m, bool hevc)
+static uint32_t profmap(int64_t m, uint32_t codec)
 {
-    if (hevc) {
+    if (codec == PLH_ENC_CODEC_HEVC) {
+        if (m == AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN_10) return 2u;
         return m == AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN ? 1u : 0u;
+    }
+    if (codec == PLH_ENC_CODEC_AV1) {
+        return 0u;
     }
     switch (m) {
     case AMF_VIDEO_ENCODER_PROFILE_BASELINE:
@@ -884,9 +971,19 @@ static uint32_t profmap(int64_t m, bool hevc)
     }
 }
 
+static uint32_t av1_qindex_to_qp(int64_t qi)
+{
+    if (qi <= 0) return 0;
+    int64_t q = (qi + 2) / 5;
+    if (q > 51) q = 51;
+    return (uint32_t)q;
+}
+
 void Encoder::apply_live(const wchar_t *n, const AMFVariantStruct &v)
 {
-    std::wstring s = n; if (s.rfind(L"Hevc", 0) == 0) s = s.substr(4);
+    std::wstring s = n;
+    if (s.rfind(L"Hevc", 0) == 0) s = s.substr(4);
+    else if (s.rfind(L"Av1", 0) == 0) s = s.substr(3);
     if ((s == L"TargetBitrate" || s == L"PeakBitrate") && v.type == AMF_VARIANT_INT64) {
         std::lock_guard<std::recursive_mutex> l(mu);
         if (!open || !conn) return;
@@ -910,15 +1007,19 @@ void Encoder::apply_live(const wchar_t *n, const AMFVariantStruct &v)
         uint32_t len = 0;
         int r = plh_conn_request(conn, PLH_MSG_ENC_RECONFIG_EX, &rc, sizeof rc, NULL, 0, &len, 3000);
         alog("fps reconfig %u/%u -> %d", rc.fps_num, rc.fps_den, r);
-    } else if ((s == L"QPI" || s == L"QPP" || s == L"QP_I" || s == L"QP_P") && v.type == AMF_VARIANT_INT64) {
+    } else if ((s == L"QPI" || s == L"QPP" || s == L"QP_I" || s == L"QP_P" ||
+                s == L"QIndex_Intra" || s == L"QIndex_Inter") && v.type == AMF_VARIANT_INT64) {
         std::lock_guard<std::recursive_mutex> l(mu);
         if (!open || !conn) return;
-        if (v.int64Value < 0 || v.int64Value > 51) return;
+        bool is_av1_q = (s == L"QIndex_Intra" || s == L"QIndex_Inter");
+        if (!is_av1_q && (v.int64Value < 0 || v.int64Value > 51)) return;
+        if (is_av1_q && (v.int64Value < 1 || v.int64Value > 255)) return;
         struct plh_enc_reconfig_ex rc = {};
         rc.session_id = sid;
         rc.flags = PLH_ENC_RECFG_QP;
-        if (s == L"QPI" || s == L"QP_I") rc.qp_i = (uint32_t)v.int64Value;
-        else rc.qp_p = (uint32_t)v.int64Value;
+        uint32_t qv = is_av1_q ? av1_qindex_to_qp(v.int64Value) : (uint32_t)v.int64Value;
+        if (s == L"QPI" || s == L"QP_I" || s == L"QIndex_Intra") rc.qp_i = qv;
+        else rc.qp_p = qv;
         uint32_t len = 0;
         int r = plh_conn_request(conn, PLH_MSG_ENC_RECONFIG_EX, &rc, sizeof rc, NULL, 0, &len, 3000);
         alog("qp reconfig %s=%lld -> %d", W8(n).c_str(), (long long)v.int64Value, r);
@@ -928,9 +1029,17 @@ void Encoder::apply_live(const wchar_t *n, const AMFVariantStruct &v)
 AMF_RESULT Encoder::Init(AMF_SURFACE_FORMAT format, amf_int32 width, amf_int32 height)
 {
     std::lock_guard<std::recursive_mutex> l(mu);
-    alog("%s Init fmt=%d %dx%d", hevc ? "HEVC" : "AVC", (int)format, width, height);
+    alog("%s Init fmt=%d %dx%d", codec_tag(codec), (int)format, width, height);
     if (open) return AMF_ALREADY_INITIALIZED;
-    uint32_t pf = format == AMF_SURFACE_NV12 ? PLH_FMT_NV12 : format == AMF_SURFACE_BGRA ? PLH_FMT_BGRA8 : format == AMF_SURFACE_RGBA ? PLH_FMT_RGBA8 : 0;
+    uint32_t pf = 0;
+    switch (format) {
+    case AMF_SURFACE_NV12:        pf = PLH_FMT_NV12; break;
+    case AMF_SURFACE_BGRA:        pf = PLH_FMT_BGRA8; break;
+    case AMF_SURFACE_RGBA:        pf = PLH_FMT_RGBA8; break;
+    case AMF_SURFACE_P010:        pf = PLH_FMT_P010; break;
+    case AMF_SURFACE_R10G10B10A2: pf = PLH_FMT_RGBA10; break;
+    default: break;
+    }
     if (!pf) return AMF_SURFACE_FORMAT_NOT_SUPPORTED;
     struct plh_hello_reply hr;
     if (plh_conn_open(&conn, PLH_CLIENT_ENCODER, "amfrt64", &hr)) { conn = nullptr; alog("Init: plh-bridge unreachable"); return AMF_NO_DEVICE; }
@@ -938,9 +1047,14 @@ AMF_RESULT Encoder::Init(AMF_SURFACE_FORMAT format, amf_int32 width, amf_int32 h
     struct plh_enc_open o; memset(&o, 0, sizeof o);
     int64_t v = 0;
     AMFVariantStruct vs; AMFVariantInit(&vs);
-    o.codec = hevc ? PLH_ENC_CODEC_HEVC : PLH_ENC_CODEC_H264;
-    if (hevc ? props_.geti(AMF_VIDEO_ENCODER_HEVC_PROFILE, &v) : props_.geti(AMF_VIDEO_ENCODER_PROFILE, &v))
-        o.profile = profmap(v, hevc);
+    o.codec = codec;
+    if (codec == PLH_ENC_CODEC_HEVC) {
+        if (props_.geti(AMF_VIDEO_ENCODER_HEVC_PROFILE, &v)) o.profile = profmap(v, codec);
+    } else if (codec == PLH_ENC_CODEC_AV1) {
+        if (props_.geti(AMF_VIDEO_ENCODER_AV1_PROFILE, &v)) o.profile = profmap(v, codec);
+    } else {
+        if (props_.geti(AMF_VIDEO_ENCODER_PROFILE, &v)) o.profile = profmap(v, codec);
+    }
     o.width = width > 0 ? (uint32_t)width : 0u;
     o.height = height > 0 ? (uint32_t)height : 0u;
     o.fps_num = 60; o.fps_den = 1;
@@ -959,17 +1073,24 @@ AMF_RESULT Encoder::Init(AMF_SURFACE_FORMAT format, amf_int32 width, amf_int32 h
         AMFVariantClear(&vs);
     }
     if (o.width == 0 || o.height == 0) { close_session(); return AMF_INVALID_ARG; }
-    o.rc = geti(L"RateControlMethod", &v) ? rcmap(v, hevc) : (uint32_t)PLH_ENC_RC_CBR;
+    o.rc = geti(L"RateControlMethod", &v) ? rcmap(v, codec) : (uint32_t)PLH_ENC_RC_CBR;
     o.bitrate = geti(L"TargetBitrate", &v) && v > 0 ? (uint32_t)v : 10000000u;
     o.peak_bitrate = geti(L"PeakBitrate", &v) && v > 0 ? (uint32_t)v : o.bitrate;
     o.vbv_size = geti(L"VBVBufferSize", &v) && v > 0 ? (uint32_t)v : 0u;
-    if (hevc) {
+    if (codec == PLH_ENC_CODEC_HEVC) {
         if (props_.geti(AMF_VIDEO_ENCODER_HEVC_QP_I, &v)) o.qp_i = (uint32_t)v;
         if (props_.geti(AMF_VIDEO_ENCODER_HEVC_QP_P, &v)) o.qp_p = (uint32_t)v;
         if (props_.geti(AMF_VIDEO_ENCODER_HEVC_MIN_QP_I, &v) || props_.geti(AMF_VIDEO_ENCODER_HEVC_MIN_QP_P, &v))
             o.min_qp = (uint32_t)v;
         if (props_.geti(AMF_VIDEO_ENCODER_HEVC_MAX_QP_I, &v) || props_.geti(AMF_VIDEO_ENCODER_HEVC_MAX_QP_P, &v))
             o.max_qp = (uint32_t)v;
+    } else if (codec == PLH_ENC_CODEC_AV1) {
+        if (props_.geti(AMF_VIDEO_ENCODER_AV1_Q_INDEX_INTRA, &v)) o.qp_i = av1_qindex_to_qp(v);
+        if (props_.geti(AMF_VIDEO_ENCODER_AV1_Q_INDEX_INTER, &v)) o.qp_p = av1_qindex_to_qp(v);
+        if (props_.geti(AMF_VIDEO_ENCODER_AV1_MIN_Q_INDEX_INTRA, &v) || props_.geti(AMF_VIDEO_ENCODER_AV1_MIN_Q_INDEX_INTER, &v))
+            o.min_qp = av1_qindex_to_qp(v);
+        if (props_.geti(AMF_VIDEO_ENCODER_AV1_MAX_Q_INDEX_INTRA, &v) || props_.geti(AMF_VIDEO_ENCODER_AV1_MAX_Q_INDEX_INTER, &v))
+            o.max_qp = av1_qindex_to_qp(v);
     } else {
         if (props_.geti(AMF_VIDEO_ENCODER_QP_I, &v)) o.qp_i = (uint32_t)v;
         if (props_.geti(AMF_VIDEO_ENCODER_QP_P, &v)) o.qp_p = (uint32_t)v;
@@ -977,10 +1098,10 @@ AMF_RESULT Encoder::Init(AMF_SURFACE_FORMAT format, amf_int32 width, amf_int32 h
         if (props_.geti(AMF_VIDEO_ENCODER_MAX_QP, &v)) o.max_qp = (uint32_t)v;
     }
     o.idr_period = 0;
-    if (!hevc && props_.geti(AMF_VIDEO_ENCODER_IDR_PERIOD, &v)) {
+    if (codec == PLH_ENC_CODEC_H264 && props_.geti(AMF_VIDEO_ENCODER_IDR_PERIOD, &v)) {
         o.idr_period = v > 0 ? (v > (int64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)v) : 0u;
     }
-    if (hevc && props_.geti(AMF_VIDEO_ENCODER_HEVC_GOP_SIZE, &v)) {
+    if (codec == PLH_ENC_CODEC_HEVC && props_.geti(AMF_VIDEO_ENCODER_HEVC_GOP_SIZE, &v)) {
         int64_t g = 1;
         props_.geti(AMF_VIDEO_ENCODER_HEVC_NUM_GOPS_PER_IDR, &g);
         if (g <= 0 || v <= 0) {
@@ -990,15 +1111,42 @@ AMF_RESULT Encoder::Init(AMF_SURFACE_FORMAT format, amf_int32 width, amf_int32 h
             o.idr_period = (uv > UINT32_MAX / ug) ? UINT32_MAX : (uint32_t)(uv * ug);
         }
     }
+    if (codec == PLH_ENC_CODEC_AV1 && props_.geti(AMF_VIDEO_ENCODER_AV1_GOP_SIZE, &v)) {
+        o.idr_period = v > 0 ? (v > (int64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)v) : 0u;
+    }
     o.quality = -1;
-    if (geti(L"QualityPreset", &v)) o.quality = qmap(v, hevc);
-    if (hevc ? props_.geti(AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE, &v)
-             : props_.geti(AMF_VIDEO_ENCODER_OUTPUT_FULL_RANGE_COLOR, &v))
-        o.full_range = (v != 0) ? 1u : 0u;
+    if (geti(L"QualityPreset", &v)) o.quality = qmap(v, codec);
+    if (codec == PLH_ENC_CODEC_HEVC) {
+        if (props_.geti(AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE, &v)) o.full_range = (v != 0) ? 1u : 0u;
+    } else if (codec == PLH_ENC_CODEC_AV1) {
+        if (props_.geti(AMF_VIDEO_ENCODER_AV1_NOMINAL_RANGE, &v)) o.full_range = (v != 0) ? 1u : 0u;
+    } else {
+        if (props_.geti(AMF_VIDEO_ENCODER_OUTPUT_FULL_RANGE_COLOR, &v)) o.full_range = (v != 0) ? 1u : 0u;
+    }
+
+    /* HDR10 / 10-bit detection */
+    bool want_hdr10 = (pf == PLH_FMT_P010 || pf == PLH_FMT_RGBA10);
+    if (codec == PLH_ENC_CODEC_HEVC) {
+        if (o.profile == 2u) want_hdr10 = true;
+        if (props_.geti(AMF_VIDEO_ENCODER_HEVC_COLOR_BIT_DEPTH, &v) && v == AMF_COLOR_BIT_DEPTH_10)
+            want_hdr10 = true;
+        if (props_.geti(AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC, &v) &&
+            v == AMF_COLOR_TRANSFER_CHARACTERISTIC_SMPTE2084)
+            want_hdr10 = true;
+        if (want_hdr10 && o.profile == 0u) o.profile = 2u;
+    } else if (codec == PLH_ENC_CODEC_AV1) {
+        if (props_.geti(AMF_VIDEO_ENCODER_AV1_COLOR_BIT_DEPTH, &v) && v == AMF_COLOR_BIT_DEPTH_10)
+            want_hdr10 = true;
+        if (props_.geti(AMF_VIDEO_ENCODER_AV1_OUTPUT_TRANSFER_CHARACTERISTIC, &v) &&
+            v == AMF_COLOR_TRANSFER_CHARACTERISTIC_SMPTE2084)
+            want_hdr10 = true;
+    }
+    if (want_hdr10) o.flags |= PLH_ENC_OPEN_F_HDR10;
+
     o.in_format = pf; o.in_slot_count = 2;
-    alog("ENC_OPEN codec=%u prof=%u %ux%u %u/%u rc=%u br=%u peak=%u idr=%u q=%d fr=%u fmt=%u",
+    alog("ENC_OPEN codec=%u prof=%u %ux%u %u/%u rc=%u br=%u peak=%u idr=%u q=%d fr=%u fmt=%u flags=0x%x",
          o.codec, o.profile, o.width, o.height, o.fps_num, o.fps_den, o.rc, o.bitrate,
-         o.peak_bitrate, o.idr_period, (int)o.quality, o.full_range, o.in_format);
+         o.peak_bitrate, o.idr_period, (int)o.quality, o.full_range, o.in_format, o.flags);
 
     uint32_t len = 0;
     int st = plh_conn_request(conn, PLH_MSG_ENC_OPEN, &o, sizeof o, &orp, sizeof orp, &len, 8000);
@@ -1024,7 +1172,7 @@ AMF_RESULT Encoder::Init(AMF_SURFACE_FORMAT format, amf_int32 width, amf_int32 h
     for (auto b : out) b->Release();
     out.clear(); nframes = 0;   /* new session: first frame is an IDR, slots restart at 0 */
 
-    /* Populate EXTRADATA property (SPS+PPS or VPS+SPS+PPS in Annex B format) */
+    /* Populate EXTRADATA property (SPS+PPS, VPS+SPS+PPS, or AV1 Sequence OBU) */
     {
         struct plh_enc_session_ref ref = {};
         ref.session_id = sid;
@@ -1037,7 +1185,10 @@ AMF_RESULT Encoder::Init(AMF_SURFACE_FORMAT format, amf_int32 width, amf_int32 h
             AMFVariantStruct ev; AMFVariantInit(&ev);
             ev.type = AMF_VARIANT_INTERFACE;
             ev.pInterface = eb;
-            props_.set(hevc ? AMF_VIDEO_ENCODER_HEVC_EXTRADATA : AMF_VIDEO_ENCODER_EXTRADATA, ev);
+            const wchar_t *edk = codec == PLH_ENC_CODEC_HEVC ? AMF_VIDEO_ENCODER_HEVC_EXTRADATA :
+                                 codec == PLH_ENC_CODEC_AV1  ? AMF_VIDEO_ENCODER_AV1_EXTRA_DATA :
+                                                               AMF_VIDEO_ENCODER_EXTRADATA;
+            props_.set(edk, ev);
             eb->Release();
             alog("session %u extradata: %u bytes", sid, edlen);
         }
@@ -1057,7 +1208,9 @@ AMF_RESULT Encoder::ReInit(amf_int32 width, amf_int32 height)
     out.clear(); nframes = 0; drained = false;
     AMFVariantStruct z; AMFVariantInit(&z);
     z.type = AMF_VARIANT_SIZE; z.sizeValue.width = width; z.sizeValue.height = height;
-    props_.set(hevc ? L"HevcFrameSize" : L"FrameSize", z);
+    const wchar_t *fsk = codec == PLH_ENC_CODEC_HEVC ? L"HevcFrameSize" :
+                         codec == PLH_ENC_CODEC_AV1  ? L"Av1FrameSize"  : L"FrameSize";
+    props_.set(fsk, z);
     return Init(f, width, height);
 }
 
@@ -1080,10 +1233,10 @@ AMF_RESULT Encoder::Terminate()
 
 /* The frame sent to the bridge must be exactly the session size. When the source is smaller (texture/surface
  * not yet resized after a display switch) the missing area is filled with black instead of failing the frame. */
-static void pad_black(uint8_t *slot, uint32_t stride, uint64_t uvoff, bool nv12, uint32_t cw, uint32_t ch, uint32_t w, uint32_t h)
+static void pad_black(uint8_t *slot, uint32_t stride, uint64_t uvoff, uint32_t pixfmt, uint32_t cw, uint32_t ch, uint32_t w, uint32_t h)
 {
     if (cw >= w && ch >= h) return;
-    if (nv12) {
+    if (pixfmt == PLH_FMT_NV12) {
         uint32_t uvw = (w + 1u) & ~1u;
         uint32_t uvcw = cw < uvw ? cw : uvw;
         for (uint32_t y = 0; y < h; y++) if (y >= ch) memset(slot + (size_t)y * stride, 16, w); else if (cw < w) memset(slot + (size_t)y * stride + cw, 16, w - cw);
@@ -1091,11 +1244,25 @@ static void pad_black(uint8_t *slot, uint32_t stride, uint64_t uvoff, bool nv12,
             uint8_t *row = slot + uvoff + (size_t)y * stride;
             if (y >= (ch + 1) / 2) memset(row, 128, uvw); else if (uvcw < uvw) memset(row + uvcw, 128, uvw - uvcw);
         }
+    } else if (pixfmt == PLH_FMT_P010) {
+        uint32_t uvw = (w + 1u) & ~1u;
+        uint32_t uvcw = cw < uvw ? cw : uvw;
+        for (uint32_t y = 0; y < h; y++) {
+            uint16_t *row = (uint16_t *)(slot + (size_t)y * stride);
+            uint32_t from = y >= ch ? 0 : cw;
+            for (uint32_t x = from; x < w; x++) row[x] = 0x0400u; /* Y=16<<6 */
+        }
+        for (uint32_t y = 0; y < (h + 1) / 2; y++) {
+            uint16_t *row = (uint16_t *)(slot + uvoff + (size_t)y * stride);
+            uint32_t from = y >= (ch + 1) / 2 ? 0 : uvcw;
+            for (uint32_t x = from; x < uvw; x++) row[x] = 0x8000u; /* UV=128<<6 */
+        }
     } else {
+        uint32_t blk = (pixfmt == PLH_FMT_RGBA10 || pixfmt == PLH_FMT_BGRA10) ? 0xc0000000u : 0xff000000u;
         for (uint32_t y = 0; y < h; y++) {
             uint32_t *row = (uint32_t *)(slot + (size_t)y * stride);
             uint32_t from = y >= ch ? 0 : cw;
-            for (uint32_t x = from; x < w; x++) row[x] = 0xff000000u;
+            for (uint32_t x = from; x < w; x++) row[x] = blk;
         }
     }
 }
@@ -1113,6 +1280,8 @@ AMF_RESULT Encoder::read_texture(SurfaceImpl *s, uint8_t *slot, uint32_t stride,
     switch (d.Format) {
     case DXGI_FORMAT_NV12:
         pixfmt = PLH_FMT_NV12; break;
+    case DXGI_FORMAT_P010:
+        pixfmt = PLH_FMT_P010; break;
     case DXGI_FORMAT_B8G8R8A8_UNORM:
     case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
         pixfmt = PLH_FMT_BGRA8; break;
@@ -1122,6 +1291,8 @@ AMF_RESULT Encoder::read_texture(SurfaceImpl *s, uint8_t *slot, uint32_t stride,
     case DXGI_FORMAT_R8G8B8A8_UNORM:
     case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
         pixfmt = PLH_FMT_RGBA8; break;
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+        pixfmt = PLH_FMT_RGBA10; break;
     default:
         return AMF_SURFACE_FORMAT_NOT_SUPPORTED;
     }
@@ -1152,11 +1323,12 @@ AMF_RESULT Encoder::read_texture(SurfaceImpl *s, uint8_t *slot, uint32_t stride,
         else {
             uint32_t cw = d.Width < (uint32_t)w ? d.Width : (uint32_t)w, ch = d.Height < (uint32_t)h ? d.Height : (uint32_t)h;
             const uint8_t *p = (const uint8_t *)m.pData;
-            if (pixfmt == PLH_FMT_NV12) {
-                for (uint32_t y = 0; y < ch; y++) memcpy(slot + (size_t)y * stride, p + (size_t)y * m.RowPitch, cw);
+            if (pixfmt == PLH_FMT_NV12 || pixfmt == PLH_FMT_P010) {
+                uint32_t bpp = pixfmt == PLH_FMT_P010 ? 2u : 1u;
+                for (uint32_t y = 0; y < ch; y++) memcpy(slot + (size_t)y * stride, p + (size_t)y * m.RowPitch, (size_t)cw * bpp);
                 *uvoff = (uint64_t)stride * (uint32_t)h;
                 const uint8_t *uv = p + (size_t)m.RowPitch * d.Height;
-                uint32_t uv_cw = (cw + 1u) & ~1u;
+                uint32_t uv_cw = ((cw + 1u) & ~1u) * bpp;
                 if (uv_cw > m.RowPitch) uv_cw = m.RowPitch;
                 for (uint32_t y = 0; y < (ch + 1) / 2; y++) memcpy(slot + *uvoff + (size_t)y * stride, uv + (size_t)y * m.RowPitch, uv_cw);
             } else {
@@ -1165,7 +1337,7 @@ AMF_RESULT Encoder::read_texture(SurfaceImpl *s, uint8_t *slot, uint32_t stride,
             }
             *pf = pixfmt;
             dc->Unmap(stage[idx], 0);
-            pad_black(slot, stride, *uvoff, pixfmt == PLH_FMT_NV12, cw, ch, (uint32_t)w, (uint32_t)h);
+            pad_black(slot, stride, *uvoff, pixfmt, cw, ch, (uint32_t)w, (uint32_t)h);
             *rw = (uint32_t)w; *rh = (uint32_t)h;
         }
     }
@@ -1184,15 +1356,21 @@ AMF_RESULT Encoder::SubmitInput(AMFData *data)
 
     /* forced IDR: property of the surface or of the component */
     int64_t ft = 0; bool force = false;
-    const wchar_t *fk = hevc ? AMF_VIDEO_ENCODER_HEVC_FORCE_PICTURE_TYPE : AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE;
+    const wchar_t *fk = codec == PLH_ENC_CODEC_HEVC ? AMF_VIDEO_ENCODER_HEVC_FORCE_PICTURE_TYPE :
+                        codec == PLH_ENC_CODEC_AV1  ? AMF_VIDEO_ENCODER_AV1_FORCE_FRAME_TYPE :
+                                                      AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE;
     auto is_forced_key = [this](int64_t t) {
-        return hevc
-            ? (t == AMF_VIDEO_ENCODER_HEVC_PICTURE_TYPE_IDR || t == AMF_VIDEO_ENCODER_HEVC_PICTURE_TYPE_I)
-            : (t == AMF_VIDEO_ENCODER_PICTURE_TYPE_IDR || t == AMF_VIDEO_ENCODER_PICTURE_TYPE_I);
+        if (codec == PLH_ENC_CODEC_HEVC)
+            return t == AMF_VIDEO_ENCODER_HEVC_PICTURE_TYPE_IDR || t == AMF_VIDEO_ENCODER_HEVC_PICTURE_TYPE_I;
+        if (codec == PLH_ENC_CODEC_AV1)
+            return t == AMF_VIDEO_ENCODER_AV1_FORCE_FRAME_TYPE_KEY || t == AMF_VIDEO_ENCODER_AV1_FORCE_FRAME_TYPE_INTRA_ONLY;
+        return t == AMF_VIDEO_ENCODER_PICTURE_TYPE_IDR || t == AMF_VIDEO_ENCODER_PICTURE_TYPE_I;
     };
     if (s->props_.geti(fk, &ft) && is_forced_key(ft)) force = true;
-    if (hevc) {
+    if (codec == PLH_ENC_CODEC_HEVC) {
         if (s->props_.geti(AMF_VIDEO_ENCODER_HEVC_INSERT_HEADER, &ft) && ft != 0) force = true;
+    } else if (codec == PLH_ENC_CODEC_AV1) {
+        if (s->props_.geti(AMF_VIDEO_ENCODER_AV1_FORCE_INSERT_SEQUENCE_HEADER, &ft) && ft != 0) force = true;
     } else {
         if ((s->props_.geti(AMF_VIDEO_ENCODER_INSERT_SPS, &ft) && ft != 0) ||
             (s->props_.geti(AMF_VIDEO_ENCODER_INSERT_PPS, &ft) && ft != 0))
@@ -1239,13 +1417,16 @@ AMF_RESULT Encoder::SubmitInput(AMFData *data)
 
     if (!encoded) {
         bool is_nv12 = (s->fmt == AMF_SURFACE_NV12);
+        bool is_p010 = (s->fmt == AMF_SURFACE_P010);
         if (s->mem == AMF_MEMORY_DX11 && s->tex) {
             D3D11_TEXTURE2D_DESC td; s->tex->GetDesc(&td);
             is_nv12 = (td.Format == DXGI_FORMAT_NV12);
+            is_p010 = (td.Format == DXGI_FORMAT_P010);
         }
         uint32_t sw = (uint32_t)w, sh = (uint32_t)h;
-        uint32_t stride = (sw * (is_nv12 ? 1u : 4u) + 255u) & ~255u;
-        uint64_t need = is_nv12
+        uint32_t bpp = is_nv12 ? 1u : is_p010 ? 2u : 4u;
+        uint32_t stride = (sw * bpp + 255u) & ~255u;
+        uint64_t need = (is_nv12 || is_p010)
             ? (uint64_t)stride * ((uint64_t)sh + ((uint64_t)sh + 1u) / 2u)
             : (uint64_t)stride * (uint64_t)sh;
         if (need > orp.in_slot_size) {
@@ -1266,24 +1447,27 @@ AMF_RESULT Encoder::SubmitInput(AMFData *data)
         } else if (s->mem == AMF_MEMORY_HOST && !s->planes.empty()) {
             uint32_t cw = (uint32_t)(s->w < w ? s->w : w), ch = (uint32_t)(s->h < h ? s->h : h);
             fr.width = sw; fr.height = sh;
-            if (s->fmt == AMF_SURFACE_NV12) {
+            if (amf_fmt_semiplanar(s->fmt)) {
                 if (s->planes.size() < 2 || !s->planes[0]->ptr || !s->planes[1]->ptr) {
                     r = AMF_INVALID_ARG;
                 } else {
-                    fr.format = PLH_FMT_NV12; fr.uv_offset = (uint64_t)stride * sh;
-                    for (uint32_t y = 0; y < ch; y++) memcpy(slot + (size_t)y * stride, (uint8_t *)s->planes[0]->ptr + (size_t)y * s->planes[0]->pitch, cw);
-                    uint32_t uv_cw = (cw + 1u) & ~1u;
+                    uint32_t sbpp = (s->fmt == AMF_SURFACE_P010) ? 2u : 1u;
+                    fr.format = (s->fmt == AMF_SURFACE_P010) ? PLH_FMT_P010 : PLH_FMT_NV12;
+                    fr.uv_offset = (uint64_t)stride * sh;
+                    for (uint32_t y = 0; y < ch; y++) memcpy(slot + (size_t)y * stride, (uint8_t *)s->planes[0]->ptr + (size_t)y * s->planes[0]->pitch, (size_t)cw * sbpp);
+                    uint32_t uv_cw = ((cw + 1u) & ~1u) * sbpp;
                     if (uv_cw > (uint32_t)s->planes[1]->pitch) uv_cw = (uint32_t)s->planes[1]->pitch;
                     for (uint32_t y = 0; y < (ch + 1) / 2; y++) memcpy(slot + fr.uv_offset + (size_t)y * stride, (uint8_t *)s->planes[1]->ptr + (size_t)y * s->planes[1]->pitch, uv_cw);
-                    pad_black(slot, stride, fr.uv_offset, true, cw, ch, sw, sh);
+                    pad_black(slot, stride, fr.uv_offset, fr.format, cw, ch, sw, sh);
                 }
             } else {
                 if (!s->planes[0]->ptr) {
                     r = AMF_INVALID_ARG;
                 } else {
-                    fr.format = s->fmt == AMF_SURFACE_BGRA ? PLH_FMT_BGRA8 : PLH_FMT_RGBA8;
+                    fr.format = s->fmt == AMF_SURFACE_BGRA ? PLH_FMT_BGRA8 :
+                                s->fmt == AMF_SURFACE_R10G10B10A2 ? PLH_FMT_RGBA10 : PLH_FMT_RGBA8;
                     for (uint32_t y = 0; y < ch; y++) memcpy(slot + (size_t)y * stride, (uint8_t *)s->planes[0]->ptr + (size_t)y * s->planes[0]->pitch, (size_t)cw * 4);
-                    pad_black(slot, stride, fr.uv_offset, false, cw, ch, sw, sh);
+                    pad_black(slot, stride, fr.uv_offset, fr.format, cw, ch, sw, sh);
                 }
             }
         } else r = AMF_NOT_SUPPORTED;
@@ -1302,10 +1486,19 @@ AMF_RESULT Encoder::SubmitInput(AMFData *data)
     b->pts = (amf_pts)rr.pts;
     b->dur = dur;
     AMFVariantStruct t; AMFVariantInit(&t); t.type = AMF_VARIANT_INT64;
-    t.int64Value = rr.keyframe
-        ? (hevc ? (amf_int64)AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE_IDR : (amf_int64)AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_IDR)
-        : (hevc ? (amf_int64)AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE_P : (amf_int64)AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_P);
-    b->props_.set(hevc ? AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE : AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE, t);
+    if (codec == PLH_ENC_CODEC_HEVC) {
+        t.int64Value = rr.keyframe ? (amf_int64)AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE_IDR
+                                   : (amf_int64)AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE_P;
+        b->props_.set(AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE, t);
+    } else if (codec == PLH_ENC_CODEC_AV1) {
+        t.int64Value = rr.keyframe ? (amf_int64)AMF_VIDEO_ENCODER_AV1_OUTPUT_FRAME_TYPE_KEY
+                                   : (amf_int64)AMF_VIDEO_ENCODER_AV1_OUTPUT_FRAME_TYPE_INTER;
+        b->props_.set(AMF_VIDEO_ENCODER_AV1_OUTPUT_FRAME_TYPE, t);
+    } else {
+        t.int64Value = rr.keyframe ? (amf_int64)AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_IDR
+                                   : (amf_int64)AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_P;
+        b->props_.set(AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE, t);
+    }
     out.push_back(b);
     nframes++;
     if (nframes <= 3 || nframes % 600 == 0) alog("frame %llu: %llu bytes key=%u encode=%lluus", (unsigned long long)nframes, (unsigned long long)rr.size, rr.keyframe, (unsigned long long)(rr.encode_ns / 1000));
@@ -1329,11 +1522,12 @@ struct Factory : AMFFactory {
     {
         alog("CreateComponent %s", W8(id).c_str());
         if (!c || !id || !pp) return AMF_INVALID_POINTER;
-        bool hevc;
-        if (!wcscmp(id, AMFVideoEncoderVCE_AVC)) hevc = false;
-        else if (!wcscmp(id, AMFVideoEncoder_HEVC)) hevc = true;
+        uint32_t codec;
+        if (!wcscmp(id, AMFVideoEncoderVCE_AVC)) codec = PLH_ENC_CODEC_H264;
+        else if (!wcscmp(id, AMFVideoEncoder_HEVC)) codec = PLH_ENC_CODEC_HEVC;
+        else if (!wcscmp(id, AMFVideoEncoder_AV1) || !wcscmp(id, L"AMFVideoEncoder_AV1")) codec = PLH_ENC_CODEC_AV1;
         else { alog("component not implemented : %s", W8(id).c_str()); *pp = nullptr; return AMF_NOT_FOUND; }
-        *pp = new Encoder(static_cast<Context *>(c), hevc); return AMF_OK;
+        *pp = new Encoder(static_cast<Context *>(c), codec); return AMF_OK;
     }
     AMF_RESULT AMF_STD_CALL SetCacheFolder(const wchar_t *) override { return AMF_OK; }
     const wchar_t *AMF_STD_CALL GetCacheFolder() override { return cache; }

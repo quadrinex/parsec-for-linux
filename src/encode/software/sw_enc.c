@@ -102,7 +102,10 @@ static plh_encoder *sw_create(const char *device, const plh_enc_params *pin, cha
     (void)device;
 #define SW_ERR(...) do { if (err && errlen) snprintf(err, errlen, __VA_ARGS__); } while (0)
     if (load_x264()) { SW_ERR("software: libx264 not found"); return NULL; }
-    if (pin->codec != PLH_CODEC_H264) { SW_ERR("software: HEVC not supported"); return NULL; }
+    if (pin->codec == PLH_CODEC_HEVC) { SW_ERR("software: HEVC not supported"); return NULL; }
+    if (pin->codec == PLH_CODEC_AV1)  { SW_ERR("software: AV1 not supported"); return NULL; }
+    if (pin->codec != PLH_CODEC_H264) { SW_ERR("software: unsupported codec %d", (int)pin->codec); return NULL; }
+    if (pin->hdr10) { SW_ERR("software: HDR10 not supported"); return NULL; }
     if ((pin->width & 1) || (pin->height & 1) || !pin->width || !pin->height) {
         SW_ERR("software: even dimensions required"); return NULL;
     }
