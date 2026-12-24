@@ -526,6 +526,133 @@ LINUX_HOST_GROUPS = [
 ]
 
 
+_QT_SPECIAL_TO_HID = {
+    Qt.Key_Return: 40,
+    Qt.Key_Enter: 40,
+    Qt.Key_Escape: 41,
+    Qt.Key_Backspace: 42,
+    Qt.Key_Tab: 43,
+    Qt.Key_Space: 44,
+    Qt.Key_Minus: 45,
+    Qt.Key_Equal: 46,
+    Qt.Key_BracketLeft: 47,
+    Qt.Key_BracketRight: 48,
+    Qt.Key_Backslash: 49,
+    Qt.Key_Semicolon: 51,
+    Qt.Key_Apostrophe: 52,
+    Qt.Key_QuoteLeft: 53,
+    Qt.Key_Comma: 54,
+    Qt.Key_Period: 55,
+    Qt.Key_Slash: 56,
+    Qt.Key_Print: 70,
+    Qt.Key_Insert: 73,
+    Qt.Key_Home: 74,
+    Qt.Key_PageUp: 75,
+    Qt.Key_Delete: 76,
+    Qt.Key_End: 77,
+    Qt.Key_PageDown: 78,
+    Qt.Key_Right: 79,
+    Qt.Key_Left: 80,
+    Qt.Key_Down: 81,
+    Qt.Key_Up: 82,
+}
+
+
+def qt_key_to_parsec(qt_key, qt_mods):
+    """Converts a Qt key + modifiers into Parsec (MTY_Mod, USB HID usage) or None if modifier-only."""
+    if qt_key in (Qt.Key_Control, Qt.Key_Shift, Qt.Key_Alt, Qt.Key_Meta, Qt.Key_AltGr, Qt.Key_unknown):
+        return None
+    hid = None
+    if Qt.Key_A <= qt_key <= Qt.Key_Z:
+        hid = 4 + (int(qt_key) - int(Qt.Key_A))
+    elif Qt.Key_1 <= qt_key <= Qt.Key_9:
+        hid = 30 + (int(qt_key) - int(Qt.Key_1))
+    elif qt_key == Qt.Key_0:
+        hid = 39
+    elif Qt.Key_F1 <= qt_key <= Qt.Key_F12:
+        hid = 58 + (int(qt_key) - int(Qt.Key_F1))
+    elif Qt.Key_F13 <= qt_key <= Qt.Key_F24:
+        hid = 104 + (int(qt_key) - int(Qt.Key_F13))
+    elif qt_key in _QT_SPECIAL_TO_HID:
+        hid = _QT_SPECIAL_TO_HID[qt_key]
+    if hid is None:
+        return None
+
+    mod = 0
+    if qt_mods & Qt.ControlModifier:
+        mod |= parsecconfig.MTY_MOD_LCTRL
+    if qt_mods & Qt.AltModifier:
+        mod |= parsecconfig.MTY_MOD_LALT
+    if qt_mods & Qt.ShiftModifier:
+        mod |= parsecconfig.MTY_MOD_LSHIFT
+    if qt_mods & Qt.MetaModifier:
+        mod |= parsecconfig.MTY_MOD_LWIN
+    return mod, hid
+
+
+class KeyCaptureButton(QPushButton):
+    """Push button that records a keyboard shortcut on click and stores Parsec (mod, hid_key)."""
+
+    binding_changed = Signal(int, int)
+
+    def __init__(self, mod=0, key=0, parent=None):
+        super().__init__(parent)
+        self._mod = int(mod)
+        self._key = int(key)
+        self._recording = False
+        self.setMinimumWidth(145)
+        self.clicked.connect(self._toggle_record)
+        self._update_text()
+
+    def binding(self):
+        return self._mod, self._key
+
+    def set_binding(self, mod, key):
+        self._mod = int(mod)
+        self._key = int(key)
+        self._recording = False
+        self._update_text()
+
+    def _update_text(self):
+        if self._recording:
+            self.setText("Press shortcut... (Esc)")
+            self.setStyleSheet("QPushButton { background-color: #f39c12; color: #111; font-weight: bold; }")
+        else:
+            self.setText(parsecconfig.hotkey_to_str(self._mod, self._key))
+            self.setStyleSheet("")
+
+    def _toggle_record(self):
+        self._recording = not self._recording
+        self._update_text()
+        if self._recording:
+            self.setFocus(Qt.OtherFocusReason)
+
+    def focusOutEvent(self, event):
+        if self._recording:
+            self._recording = False
+            self._update_text()
+        super().focusOutEvent(event)
+
+    def keyPressEvent(self, event):
+        if not self._recording:
+            super().keyPressEvent(event)
+            return
+        if event.key() == Qt.Key_Escape and event.modifiers() == Qt.NoModifier:
+            self._recording = False
+            self._update_text()
+            event.accept()
+            return
+        conv = qt_key_to_parsec(event.key(), event.modifiers())
+        if conv is None:
+            event.accept()
+            return
+        self._mod, self._key = conv
+        self._recording = False
+        self._update_text()
+        self.binding_changed.emit(self._mod, self._key)
+        event.accept()
+
+
 def _style_perm_button(btn, label, active):
     btn.setText(f"{label}: {'ON' if active else 'BLOCKED'}")
     if active:
@@ -563,6 +690,7 @@ class Settings(QDialog):
 
         self._build_clients_tab()
         self._build_parsec_config_tab()
+        self._build_keybinds_tab()
         self._build_linux_host_tab()
         self._build_share_friends_tab()
         self._build_files_tab()
@@ -580,6 +708,7 @@ class Settings(QDialog):
         self._perm_state = {"keyboard": True, "mouse": True, "gamepad": True}
         self._parsec_orig = {}
         self.reload_parsec_config()
+        self.reload_hotkeys()
         self.refresh()
 
     def _restart_host(self):
@@ -825,6 +954,125 @@ class Settings(QDialog):
         outer.addLayout(btns)
 
         self.tabs.addTab(tab, "Parsec Settings (config.json)")
+
+    # ------------------------------------------------------------------ Tab 2b: Parsec Keybinds (hotkey.json)
+    def _build_keybinds_tab(self):
+        tab = QWidget()
+        outer = QVBoxLayout(tab)
+
+        tip = QLabel(
+            "All Parsec host & client hotkeys from hotkey.json. Click a shortcut button and press your new key "
+            "combination to rebind. To trigger them natively from KDE Wayland even when Parsec is hidden, bind "
+            "KDE System Settings -> Shortcuts to:  parsec-linux-host approve | kick | ignore | hotkey <action>"
+        )
+        tip.setWordWrap(True)
+        tip.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        outer.addWidget(tip)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        container = QWidget()
+        cv = QVBoxLayout(container)
+
+        self.hotkey_rows = {}  # action_id -> (KeyCaptureButton, QCheckBox global)
+        self._hotkey_extra = {}
+        sections = {}
+        for aid, cat, label, dmod, dkey, dglob, desc in parsecconfig.KNOWN_HOTKEYS:
+            if cat not in sections:
+                gb = QGroupBox(f"Parsec {cat} Hotkeys")
+                fl = QFormLayout(gb)
+                sections[cat] = fl
+                cv.addWidget(gb)
+
+            row_w = QWidget()
+            rh = QHBoxLayout(row_w)
+            rh.setContentsMargins(0, 0, 0, 0)
+
+            cap = KeyCaptureButton(dmod, dkey)
+            cap.setToolTip(f"Action: {aid}\n{desc}")
+            rh.addWidget(cap)
+
+            chk_g = QCheckBox("Global")
+            chk_g.setChecked(dglob)
+            chk_g.setToolTip("Allow Parsec to listen globally inside Wine when unfocused.")
+            rh.addWidget(chk_g)
+
+            b_clr = QPushButton("Clear")
+            b_clr.setMaximumWidth(64)
+            b_clr.clicked.connect(lambda _c=False, c=cap: c.set_binding(0, 0))
+            rh.addWidget(b_clr)
+
+            b_trig = QPushButton("Trigger")
+            b_trig.setMaximumWidth(72)
+            b_trig.setToolTip(f"Send current shortcut for '{aid}' to Parsec now.")
+            b_trig.clicked.connect(lambda _c=False, a=aid: self._trigger_hotkey(a))
+            rh.addWidget(b_trig)
+
+            lbl = QLabel(label)
+            lbl.setToolTip(f"{aid}: {desc}")
+            sections[cat].addRow(lbl, row_w)
+            self.hotkey_rows[aid] = (cap, chk_g)
+
+        cv.addStretch(1)
+        scroll.setWidget(container)
+        outer.addWidget(scroll, 1)
+
+        btns = QHBoxLayout()
+        b_rel = QPushButton("Reload")
+        b_rel.clicked.connect(self.reload_hotkeys)
+        btns.addWidget(b_rel)
+        b_def = QPushButton("Reset defaults")
+        b_def.clicked.connect(self._reset_default_hotkeys)
+        btns.addWidget(b_def)
+        btns.addStretch(1)
+        b_save = QPushButton("Save hotkey.json")
+        b_save.clicked.connect(self.save_hotkeys)
+        btns.addWidget(b_save)
+        b_sr = QPushButton("Save & Restart Host")
+        b_sr.clicked.connect(lambda: self.save_hotkeys() and self._restart_host())
+        btns.addWidget(b_sr)
+        outer.addLayout(btns)
+
+        self.tabs.addTab(tab, "Keybinds (hotkey.json)")
+
+    def reload_hotkeys(self):
+        data = parsecconfig.read_hotkeys()
+        self._hotkey_extra = {k: v for k, v in data.items() if k not in self.hotkey_rows}
+        for aid, (cap, chk_g) in self.hotkey_rows.items():
+            entry = data.get(aid, {"mod": 0, "key": 0, "global": False})
+            cap.set_binding(entry.get("mod", 0), entry.get("key", 0))
+            chk_g.setChecked(bool(entry.get("global", False)))
+
+    def _reset_default_hotkeys(self):
+        defs = parsecconfig.default_hotkeys()
+        for aid, (cap, chk_g) in self.hotkey_rows.items():
+            entry = defs[aid]
+            cap.set_binding(entry["mod"], entry["key"])
+            chk_g.setChecked(entry["global"])
+        self.note.setText("Defaults loaded. Click 'Save hotkey.json' or 'Save & Restart Host' to apply.")
+
+    def _trigger_hotkey(self, action_id):
+        cap, _chk = self.hotkey_rows[action_id]
+        mod, key = cap.binding()
+        combo = parsecconfig.hotkey_to_winctl(mod, key)
+        if not combo:
+            self.note.setText(f"Hotkey '{action_id}' is unbound.")
+            return
+        run_host("hotkey", combo)
+        self.note.setText(f"Triggered '{action_id}' ({parsecconfig.hotkey_to_str(mod, key)}) inside Wine.")
+
+    def save_hotkeys(self):
+        out = dict(self._hotkey_extra)
+        for aid, (cap, chk_g) in self.hotkey_rows.items():
+            mod, key = cap.binding()
+            out[aid] = {"mod": mod, "key": key, "global": bool(chk_g.isChecked())}
+        try:
+            p = parsecconfig.write_hotkeys(out)
+        except (OSError, ValueError) as e:
+            self.note.setText(f"Hotkeys not saved: {e}")
+            return False
+        self.note.setText(f"Saved keybinds to {p} (backup at hotkey.json.bak). Restart the host to apply in Parsec.")
+        return True
 
     def _toggle_hidden_parsec_rows(self, show_hidden):
         for _k, (_w, _kind, _meta, _en, lbl, row_w, hidden) in self.parsec_widgets.items():
@@ -1131,6 +1379,7 @@ class Settings(QDialog):
         for text in (
             f"Linux host settings: {plhconfig.config_path()}",
             f"Parsec config.json: {parsecconfig.config_json_path()}",
+            f"Parsec hotkey.json: {parsecconfig.hotkey_json_path()}",
             f"Parsec log.txt: {parsec_log_path()}",
             f"Host traces folder: {plhconfig.traces_dir()}",
         ):
@@ -1164,6 +1413,7 @@ class Settings(QDialog):
             else:
                 c.setChecked(v == "1")
         self.reload_parsec_config()
+        self.reload_hotkeys()
         self.note.clear()
 
     def open_traces_dir(self):
@@ -1382,6 +1632,8 @@ class Tray:
             run_host("open")
             self.clear_pending()
         else:
+            if parsecconfig.get_action_winctl_combo("ignore"):
+                run_host("ignore")
             self.clear_pending()
 
     def poll_parsec_log(self):

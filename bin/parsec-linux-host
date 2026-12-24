@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Starts, stops and describes the Parsec host under Wine.
-# Usage : parsec-linux-host start|stop|restart|run|status|open|approve|kick|config|tray|enable|disable|launcher add|remove
+# Usage : parsec-linux-host start|stop|restart|run|status|open|approve|kick|ignore|hotkey|config|tray|enable|disable|launcher add|remove
 set -u
 ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 UNIT=parsec-linux-host.service
@@ -347,9 +347,28 @@ open_parsec() {
     return 1
 }
 
+# Resolves a Parsec hotkey action name from hotkey.json (or returns fallback/combo unchanged).
+resolve_parsec_hotkey() {
+    local action=$1 fallback=${2:-}
+    python3 -I - "$ROOT/runtime" "$action" "$fallback" <<'PY' 2>/dev/null || printf '%s' "$fallback"
+import sys
+sys.path.insert(0, sys.argv[1])
+import parsecconfig
+act, fb = sys.argv[2], sys.argv[3]
+if act in parsecconfig.KNOWN_HOTKEYS_BY_ID:
+    print(parsecconfig.get_action_winctl_combo(act, fallback=fb))
+else:
+    print(act)
+PY
+}
+
 # Injects a local Parsec host hotkey inside the Wine prefix (tagged so plh-input-hook does not forward it to Linux).
 send_parsec_hotkey() {
     local combo=$1 winctl
+    if [ -z "$combo" ]; then
+        echo "parsec-linux-host: hotkey is unbound" >&2
+        return 1
+    fi
     if ! running; then
         echo "parsec-linux-host: parsecd.exe is not running" >&2
         return 1
@@ -449,8 +468,30 @@ case "${1:-}" in
     status) status ;;
     watch) watch_screens ;;
     open) open_parsec ;;
-    approve) send_parsec_hotkey "${PLH_APPROVE_HOTKEY:-ctrl+f1}" ;;
-    kick) send_parsec_hotkey "${PLH_KICK_HOTKEY:-ctrl+f3}" ;;
+    approve)
+        if [ -n "${PLH_APPROVE_HOTKEY:-}" ] && [ "${PLH_APPROVE_HOTKEY}" != "ctrl+f1" ]; then
+            send_parsec_hotkey "$PLH_APPROVE_HOTKEY"
+        else
+            send_parsec_hotkey "$(resolve_parsec_hotkey accept_all "${PLH_APPROVE_HOTKEY:-ctrl+f1}")"
+        fi
+        ;;
+    kick)
+        if [ -n "${PLH_KICK_HOTKEY:-}" ] && [ "${PLH_KICK_HOTKEY}" != "ctrl+f3" ]; then
+            send_parsec_hotkey "$PLH_KICK_HOTKEY"
+        else
+            send_parsec_hotkey "$(resolve_parsec_hotkey kick_all "${PLH_KICK_HOTKEY:-ctrl+f3}")"
+        fi
+        ;;
+    ignore)
+        send_parsec_hotkey "$(resolve_parsec_hotkey ignore "")"
+        ;;
+    hotkey)
+        if [ -z "${2:-}" ]; then
+            echo "usage : $0 hotkey <action|combo>  (e.g. accept_all, kick_all, ignore, ctrl+f1)" >&2
+            exit 2
+        fi
+        send_parsec_hotkey "$(resolve_parsec_hotkey "$2" "")"
+        ;;
     tray) ensure_tray ;;
     launcher) launcher "${2:-}" ;;
     enable)
@@ -469,5 +510,5 @@ case "${1:-}" in
         systemctl --user daemon-reload
         ;;
     config|ui|gui) open_config ;;
-    *) echo "usage : $0 start|stop|restart|run|status|open|approve|kick|config|tray|enable|disable|launcher add|remove" >&2; exit 2 ;;
+    *) echo "usage : $0 start|stop|restart|run|status|open|approve|kick|ignore|hotkey|config|tray|enable|disable|launcher add|remove" >&2; exit 2 ;;
 esac
