@@ -386,7 +386,7 @@ static struct icli *cli_state(struct plh_client *c)
     return s;
 }
 
-static void release_all(struct icli *s, int force)
+static void release_keys_all(struct icli *s, int force)
 {
     for (int k = 0; k < KEY_CNT; k++) {
         if (!(s->keys[k / 8] & (1u << (k % 8)))) continue;
@@ -401,6 +401,10 @@ static void release_all(struct icli *s, int force)
             }
         }
     }
+}
+
+static void release_btns_all(struct icli *s, int force)
+{
     for (int b = 0; b < PLH_BTN_COUNT; b++) {
         if (!(s->btns & (1u << b))) continue;
         if (g_btn_ref[b] > 1) {
@@ -415,6 +419,24 @@ static void release_all(struct icli *s, int force)
         }
     }
     sync_deferred_layout();
+}
+
+static void release_all(struct icli *s, int force)
+{
+    release_keys_all(s, force);
+    release_btns_all(s, force);
+}
+
+static uint32_t g_input_perms = PLH_IPERM_ALL;
+
+static void neutral_pads_all(void)
+{
+    for (struct icli *s = clients; s; s = s->next) {
+        for (uint32_t i = 0; i < 4; i++) {
+            if (s->pads[i])
+                plh_pad_update(s->pads[i], 0, 0, 0, 0, 0, 0, 0);
+        }
+    }
 }
 
 static void close_pad_slot(struct icli *s, uint32_t idx)
@@ -490,6 +512,7 @@ static int apply(struct icli *s, const struct plh_input_ev *e)
 {
     switch (e->type) {
     case PLH_IEV_KEY: {
+        if (!(g_input_perms & PLH_IPERM_KEYBOARD)) return 1;
         /* Filter Windows synthetic AltGr LCtrl (VK_LCONTROL/VK_CONTROL with scanCode 0x21D). */
         if ((e->a == 0xA2 || e->a == 0x11) && e->code == 0x21D)
             return 1;
@@ -526,9 +549,11 @@ static int apply(struct icli *s, const struct plh_input_ev *e)
         return r;
     }
     case PLH_IEV_MOVE_REL:
+        if (!(g_input_perms & PLH_IPERM_MOUSE)) return 1;
         if ((e->flags & PLH_IEV_F_INFERRED) && !is_rel_mouse_mode()) return 1; /* dropped (absolute mode) */
         return plh_input_move_rel(in, e->a, e->b);
     case PLH_IEV_MOVE_ABS:
+        if (!(g_input_perms & PLH_IPERM_MOUSE)) return 1;
         if (is_rel_mouse_mode()) return 1;                                     /* dropped (relative mode) */
         {   /* outside the desktop = invalid message: rejected (never clamped to an edge, see the 0,31 incident) */
             int64_t x64, y64;
@@ -550,6 +575,7 @@ static int apply(struct icli *s, const struct plh_input_ev *e)
             return plh_input_move_abs(in, (int)x64, (int)y64);
         }
     case PLH_IEV_BUTTON: {
+        if (!(g_input_perms & PLH_IPERM_MOUSE)) return 1;
         if (e->code >= PLH_BTN_COUNT) return -1;
         int b = e->code;
         int down = e->b != 0;
@@ -577,6 +603,7 @@ static int apply(struct icli *s, const struct plh_input_ev *e)
         return r;
     }
     case PLH_IEV_WHEEL:
+        if (!(g_input_perms & PLH_IPERM_MOUSE)) return 1;
         return plh_input_wheel(in, e->a, e->b);
     }
     return -1;
@@ -584,6 +611,42 @@ static int apply(struct icli *s, const struct plh_input_ev *e)
 
 static void handle(struct plh_client *c, const struct plh_msg_hdr *h, const void *p)
 {
+    if (h->type == PLH_MSG_INPUT_GET_PERMS) {
+        struct plh_input_perms r = { g_input_perms, 0 };
+        if (h->seq) plh_reply(c, h, &r, sizeof r);
+        return;
+    }
+    if (h->type == PLH_MSG_INPUT_SET_PERMS) {
+        if (!plh_client_is_native(c)) {
+            if (h->seq) plh_reply_error(c, h, PLH_E_PERM, "native client required");
+            return;
+        }
+        const struct plh_input_perms *pr = p;
+        if (h->size < sizeof *pr) {
+            if (h->seq) plh_reply_error(c, h, PLH_E_PROTO, "size");
+            return;
+        }
+        uint32_t old = g_input_perms;
+        g_input_perms = pr->mask & PLH_IPERM_ALL;
+        if ((old & PLH_IPERM_KEYBOARD) && !(g_input_perms & PLH_IPERM_KEYBOARD)) {
+            for (struct icli *cs = clients; cs; cs = cs->next) release_keys_all(cs, 0);
+        }
+        if ((old & PLH_IPERM_MOUSE) && !(g_input_perms & PLH_IPERM_MOUSE)) {
+            for (struct icli *cs = clients; cs; cs = cs->next) release_btns_all(cs, 0);
+        }
+        if ((old & PLH_IPERM_GAMEPAD) && !(g_input_perms & PLH_IPERM_GAMEPAD)) {
+            neutral_pads_all();
+        }
+        if (old != g_input_perms) {
+            PLH_INFO(MOD, "input perms -> kbd=%u mouse=%u gamepad=%u",
+                     (g_input_perms & PLH_IPERM_KEYBOARD) ? 1u : 0u,
+                     (g_input_perms & PLH_IPERM_MOUSE) ? 1u : 0u,
+                     (g_input_perms & PLH_IPERM_GAMEPAD) ? 1u : 0u);
+        }
+        struct plh_input_perms r = { g_input_perms, 0 };
+        if (h->seq) plh_reply(c, h, &r, sizeof r);
+        return;
+    }
     if (h->type == PLH_MSG_INPUT_REDIRECT) {   /* sent by the DXGI proxy, not an injector */
         uint32_t k = plh_client_kind(c);
         if (k != PLH_CLIENT_DXGI &&
@@ -697,7 +760,12 @@ static void handle(struct plh_client *c, const struct plh_msg_hdr *h, const void
         const struct plh_input_gamepad *g = p;
         if (h->size < sizeof *g || g->index >= 4) { if (h->seq) plh_reply_error(c, h, PLH_E_PROTO, "size"); return; }
         if (!g->connected) { close_pad_slot(s, g->index); }
-        else {
+        else if (!(g_input_perms & PLH_IPERM_GAMEPAD)) {
+            if (s->pads[g->index])
+                plh_pad_update(s->pads[g->index], 0, 0, 0, 0, 0, 0, 0);
+            if (h->seq) { struct plh_input_status st = { PLH_OK, 0 }; plh_reply(c, h, &st, sizeof st); }
+            return;
+        } else {
             if (!s->pads[g->index]) {
                 char err[128];
                 s->pads[g->index] = plh_pad_create((int)g->index, err, sizeof err);

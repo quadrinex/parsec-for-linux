@@ -19,9 +19,16 @@ enum plh_msg_type_input {
     PLH_MSG_INPUT_EVENTS      = 0x0301, /* C->D plh_input_events_hdr + ev[count]; reply only if seq != 0 (plh_input_status) */
     PLH_MSG_INPUT_SET_LAYOUT  = 0x0302, /* C->D plh_input_layout_hdr + mon[count]; reply plh_input_layout_reply */
     PLH_MSG_INPUT_RELEASE_ALL = 0x0303, /* C->D (empty) releases keys/buttons held by this client; reply if seq != 0 */
+    PLH_MSG_INPUT_SET_PERMS   = 0x0304, /* C->D plh_input_perms (native only); reply plh_input_perms */
+    PLH_MSG_INPUT_GET_PERMS   = 0x0305, /* C->D empty; reply plh_input_perms */
     PLH_MSG_INPUT_GAMEPAD     = 0x0310, /* C->D plh_input_gamepad; no reply if seq == 0 */
     PLH_MSG_INPUT_GAMEPAD_FF  = 0x0311, /* D->C event plh_input_gamepad_ff (rumble / force feedback) */
 };
+
+#define PLH_IPERM_KEYBOARD 0x01u
+#define PLH_IPERM_MOUSE    0x02u
+#define PLH_IPERM_GAMEPAD  0x04u
+#define PLH_IPERM_ALL      (PLH_IPERM_KEYBOARD | PLH_IPERM_MOUSE | PLH_IPERM_GAMEPAD)
 
 enum plh_input_ev_type {
     PLH_IEV_KEY      = 1, /* code = set 1 scancode (0 if unknown), a = Windows VK, b = 1 press / 0 release; flags EXTENDED */
@@ -103,5 +110,12 @@ struct plh_input_gamepad_ff {
     uint8_t  reserved;
 };
 PLH_STATIC_ASSERT(sizeof(struct plh_input_gamepad_ff) == 8, "input_gamepad_ff");
+
+/* Live host input permission mask (PLH_IPERM_*). */
+struct plh_input_perms {
+    uint32_t mask;        /* bitmask of PLH_IPERM_* enabled (default PLH_IPERM_ALL) */
+    uint32_t reserved;
+};
+PLH_STATIC_ASSERT(sizeof(struct plh_input_perms) == 8, "input_perms");
 
 #endif
