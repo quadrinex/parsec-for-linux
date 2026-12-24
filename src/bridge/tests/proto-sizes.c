@@ -38,6 +38,7 @@ int main(void)
     S(plh_enc_frame_reply);
     S(plh_enc_reconfig);
     S(plh_enc_session_ref);
+    S(plh_enc_stats);
     S(plh_enc_shm_header);
     return 0;
 }

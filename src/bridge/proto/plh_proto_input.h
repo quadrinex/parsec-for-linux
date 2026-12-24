@@ -25,10 +25,14 @@ enum plh_msg_type_input {
     PLH_MSG_INPUT_GAMEPAD_FF  = 0x0311, /* D->C event plh_input_gamepad_ff (rumble / force feedback) */
 };
 
-#define PLH_IPERM_KEYBOARD 0x01u
-#define PLH_IPERM_MOUSE    0x02u
-#define PLH_IPERM_GAMEPAD  0x04u
-#define PLH_IPERM_ALL      (PLH_IPERM_KEYBOARD | PLH_IPERM_MOUSE | PLH_IPERM_GAMEPAD)
+#define PLH_IPERM_KEYBOARD   0x01u
+#define PLH_IPERM_MOUSE      0x02u
+#define PLH_IPERM_GAMEPAD    0x04u
+#define PLH_IPERM_PAD_SHIFT  8u
+#define PLH_IPERM_PAD(i)     (1u << (PLH_IPERM_PAD_SHIFT + (uint32_t)(i))) /* bits 8..11: slots 0..3 */
+#define PLH_IPERM_PADS_ALL   (PLH_IPERM_PAD(0) | PLH_IPERM_PAD(1) | PLH_IPERM_PAD(2) | PLH_IPERM_PAD(3))
+#define PLH_IPERM_F_PAD_MASK (1u << 16) /* in SET_PERMS: apply explicit per-slot bits 8..11 */
+#define PLH_IPERM_ALL        (PLH_IPERM_KEYBOARD | PLH_IPERM_MOUSE | PLH_IPERM_GAMEPAD | PLH_IPERM_PADS_ALL)
 
 enum plh_input_ev_type {
     PLH_IEV_KEY      = 1, /* code = set 1 scancode (0 if unknown), a = Windows VK, b = 1 press / 0 release; flags EXTENDED */
@@ -114,7 +118,7 @@ PLH_STATIC_ASSERT(sizeof(struct plh_input_gamepad_ff) == 8, "input_gamepad_ff");
 /* Live host input permission mask (PLH_IPERM_*). */
 struct plh_input_perms {
     uint32_t mask;        /* bitmask of PLH_IPERM_* enabled (default PLH_IPERM_ALL) */
-    uint32_t reserved;
+    uint32_t pad_plugged; /* D->C reply: bitmask (1u << i) of currently plugged virtual pads 0..3 */
 };
 PLH_STATIC_ASSERT(sizeof(struct plh_input_perms) == 8, "input_perms");
 

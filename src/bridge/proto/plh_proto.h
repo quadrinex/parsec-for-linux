@@ -144,11 +144,14 @@ PLH_STATIC_ASSERT(sizeof(struct plh_pong) == 8, "pong");
 /* ---- pixel formats (shared by capture/encode) ---- */
 enum plh_pixel_format {
     PLH_FMT_INVALID = 0,
-    PLH_FMT_BGRA8 = 1,   /* = DXGI_FORMAT_B8G8R8A8_UNORM, bytes B,G,R,A; = DRM_FORMAT_ARGB8888 */
-    PLH_FMT_BGRX8 = 2,   /* alpha ignored; = DRM_FORMAT_XRGB8888 */
-    PLH_FMT_RGBA8 = 3,   /* = DRM_FORMAT_ABGR8888 */
-    PLH_FMT_RGBX8 = 4,   /* = DRM_FORMAT_XBGR8888 */
-    PLH_FMT_NV12  = 5,
+    PLH_FMT_BGRA8  = 1,  /* = DXGI_FORMAT_B8G8R8A8_UNORM, bytes B,G,R,A; = DRM_FORMAT_ARGB8888 */
+    PLH_FMT_BGRX8  = 2,  /* alpha ignored; = DRM_FORMAT_XRGB8888 */
+    PLH_FMT_RGBA8  = 3,  /* = DRM_FORMAT_ABGR8888 */
+    PLH_FMT_RGBX8  = 4,  /* = DRM_FORMAT_XBGR8888 */
+    PLH_FMT_NV12   = 5,
+    PLH_FMT_P010   = 6,  /* 10-bit 4:2:0 semi-planar (DXGI_FORMAT_P010 = DRM_FORMAT_P010) */
+    PLH_FMT_RGBA10 = 7,  /* 10-bit RGB (DXGI_FORMAT_R10G10B10A2_UNORM = DRM_FORMAT_ABGR2101010) */
+    PLH_FMT_BGRA10 = 8,  /* 10-bit BGR (DRM_FORMAT_ARGB2101010) */
 };
 
 /* Global id of a captured frame: (stream_id << 40) | frame number.
