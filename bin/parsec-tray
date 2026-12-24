@@ -39,6 +39,7 @@ except ImportError:
     sys.exit(1)
 
 HOST = str(ROOT / "bin" / "parsec-linux-host")
+AUDIO_ISOLATE_SCRIPT = str(ROOT / "runtime" / "audio-isolate.sh")
 ICON_NAME = "parsec-for-linux"
 COMPONENTS = [
     ("parsecd", "Parsec"),
@@ -81,12 +82,71 @@ _RE_CONNECTED = re.compile(r"\]\s+(.+?)\s+connected\.$")
 _RE_DISCONNECTED = re.compile(r"\]\s+(.+?)\s+disconnected\.$")
 _RE_FAILED = re.compile(r"\]\s+(.+?)\s+failed to connect\s*\([^)]*\)\.$")
 _RE_STUN = re.compile(r"\]\s+STUN reply from\s+")
+_RE_PARSEC_STATS = re.compile(
+    r"FPS:(?P<fps>\d+(?:\.\d+)?)/(?P<drops>\d+)\s*,\s*"
+    r"L:(?P<lat>[0-9./]+)\s*,\s*"
+    r"B:(?P<b_cur>\d+(?:\.\d+)?)/(?P<b_max>\d+(?:\.\d+)?)\s*,\s*"
+    r"N:(?P<net>[0-9/]+)"
+)
 PENDING_TIMEOUT_S = 35.0
 
 
 def parse_parsec_log_timestamp(line):
     m = _RE_TS.match(line.strip())
     return m.group(1) if m else ""
+
+
+def parse_parsec_stats_line(line):
+    """Parses a Parsec debug stats line (FPS/L/B/N) -> dict or None.
+
+    Example: '[D 2026-12-24 16:30:00] [0] FPS:59.9/0, L:7.0/11.5, B:16.2/25.0, N:0/0/0'
+    """
+    s = line.strip()
+    if not s:
+        return None
+    m = _RE_PARSEC_STATS.search(s)
+    if not m:
+        return None
+    lat_str = m.group("lat")
+    net_str = m.group("net")
+    try:
+        lat_parts = [float(x) for x in lat_str.split("/") if x]
+        net_parts = [int(x) for x in net_str.split("/") if x]
+    except ValueError:
+        return None
+    return {
+        "timestamp": parse_parsec_log_timestamp(s),
+        "fps": float(m.group("fps")),
+        "drops": int(m.group("drops")),
+        "latency": lat_str,
+        "latency_parts": lat_parts,
+        "bitrate_mbps": float(m.group("b_cur")),
+        "bitrate_target_mbps": float(m.group("b_max")),
+        "network": net_str,
+        "network_parts": net_parts,
+    }
+
+
+def read_latest_parsec_stats(path=None, max_bytes=65536):
+    """Reads the tail of Parsec's log.txt and returns the latest stats dict since last start, or None."""
+    p = Path(path) if path is not None else parsec_log_path()
+    try:
+        st = os.stat(p)
+        with open(p, "rb") as f:
+            if st.st_size > max_bytes:
+                f.seek(st.st_size - max_bytes)
+                f.readline()  # discard partial first line
+            text = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+
+    for line in reversed(text.splitlines()):
+        if _RE_STARTED.search(line):
+            return None
+        parsed = parse_parsec_stats_line(line)
+        if parsed is not None:
+            return parsed
+    return None
 
 
 def parse_parsec_log_line(line):
@@ -503,13 +563,25 @@ def detect_audio_sinks():
         return []
 
 
+def audio_isolate_status():
+    """Returns 'active' if the PipeWire isolated sink exists, else 'inactive'."""
+    if not shutil.which("pactl") or not os.path.exists(AUDIO_ISOLATE_SCRIPT):
+        return "inactive"
+    try:
+        r = subprocess.run([AUDIO_ISOLATE_SCRIPT, "status"], capture_output=True, text=True, timeout=1.5)
+        return "active" if r.returncode == 0 else "inactive"
+    except (OSError, subprocess.SubprocessError):
+        return "inactive"
+
+
 LINUX_HOST_GROUPS = [
     ("Capture & Display", [
-        "PLH_CAPTURE_BACKEND", "PLH_DEFAULT_DISPLAY", "PLH_CAP_DMABUF",
+        "PLH_CAPTURE_BACKEND", "PLH_DEFAULT_DISPLAY", "PLH_CAP_DMABUF", "PLH_CAP_HDR",
         "PLH_VIRTUAL_DISPLAY", "PLH_VIRTUAL_DISPLAY_AUTO", "PLH_VIRTUAL_DISPLAY_MODE", "PLH_VIRTUAL_DISPLAY_HZ",
     ]),
     ("Video & Audio", [
-        "PLH_ENABLE_AMF", "PLH_ENC_BACKEND", "PLH_ENC_DEVICE", "PLH_AMF_DIRECT_CAPTURE", "PLH_AUDIO_SINK",
+        "PLH_ENABLE_AMF", "PLH_ENC_BACKEND", "PLH_ENC_DEVICE", "PLH_AMF_DIRECT_CAPTURE",
+        "PLH_AUDIO_SINK", "PLH_AUDIO_ISOLATE",
     ]),
     ("Input & Gamepad", [
         "PLH_ENABLE_INPUT", "PLH_INPUT_BACKEND", "PLH_INPUT_MOUSE_MODE",
@@ -661,6 +733,17 @@ def _style_perm_button(btn, label, active):
         btn.setStyleSheet("QPushButton { background-color: #da4453; color: white; font-weight: bold; padding: 6px 12px; }")
 
 
+def _style_pad_slot_button(btn, idx, allowed, plugged, global_pad_on):
+    dot = "● " if plugged else ""
+    btn.setText(f"{dot}Pad {idx + 1}: {'ON' if allowed else 'OFF'}")
+    if not global_pad_on:
+        btn.setStyleSheet("QPushButton { background-color: #6c757d; color: #dddddd; padding: 4px 10px; }")
+    elif allowed:
+        btn.setStyleSheet("QPushButton { background-color: #27ae60; color: white; font-weight: bold; padding: 4px 10px; }")
+    else:
+        btn.setStyleSheet("QPushButton { background-color: #da4453; color: white; font-weight: bold; padding: 4px 10px; }")
+
+
 class Settings(QDialog):
     """Tabbed Control Center for parsec-for-linux and Parsec host settings."""
 
@@ -689,6 +772,7 @@ class Settings(QDialog):
         root.addWidget(self.tabs, 1)
 
         self._build_clients_tab()
+        self._build_live_stats_tab()
         self._build_parsec_config_tab()
         self._build_keybinds_tab()
         self._build_linux_host_tab()
@@ -705,11 +789,39 @@ class Settings(QDialog):
         foot.addWidget(b_close)
         root.addLayout(foot)
 
-        self._perm_state = {"keyboard": True, "mouse": True, "gamepad": True}
+        self._perm_state = {
+            "keyboard": True,
+            "mouse": True,
+            "gamepad": True,
+            "pads": [True, True, True, True],
+            "pads_plugged": [False, False, False, False],
+        }
+        self._enc_caps_cache = None
         self._parsec_orig = {}
+
+        self._stats_timer = QTimer(self)
+        self._stats_timer.setInterval(1500)
+        self._stats_timer.timeout.connect(self.refresh_telemetry)
+
         self.reload_parsec_config()
         self.reload_hotkeys()
         self.refresh()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.refresh_telemetry()
+        if not self._stats_timer.isActive():
+            self._stats_timer.start()
+
+    def hideEvent(self, event):
+        if self._stats_timer.isActive():
+            self._stats_timer.stop()
+        super().hideEvent(event)
+
+    def closeEvent(self, event):
+        if self._stats_timer.isActive():
+            self._stats_timer.stop()
+        super().closeEvent(event)
 
     def _restart_host(self):
         if hasattr(self.tray, "restart"):
@@ -720,7 +832,11 @@ class Settings(QDialog):
     # ------------------------------------------------------------------ Tab 1: Clients & Session
     def _build_clients_tab(self):
         tab = QWidget()
-        lay = QVBoxLayout(tab)
+        outer = QVBoxLayout(tab)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        container = QWidget()
+        lay = QVBoxLayout(container)
 
         # Pending connection request banner
         self.pending_box = QGroupBox("Pending connection request")
@@ -765,10 +881,24 @@ class Settings(QDialog):
         ph.addWidget(self.btn_kick)
         pv.addLayout(ph)
 
+        # Per-slot gamepad 1..4 toggles
+        pad_row = QHBoxLayout()
+        pad_lbl = QLabel("Gamepad slots:")
+        pad_row.addWidget(pad_lbl)
+        self.btn_perm_pads = []
+        for i in range(4):
+            bp = QPushButton()
+            bp.setCheckable(True)
+            bp.setChecked(True)
+            bp.setToolTip(f"Allow or block virtual gamepad slot {i + 1} (● = currently plugged)")
+            bp.clicked.connect(self._on_perm_toggle)
+            pad_row.addWidget(bp)
+            self.btn_perm_pads.append(bp)
+        pv.addLayout(pad_row)
+
         self.perm_info = QLabel(
-            "Toggles immediately allow or block remote Keyboard, Mouse, and Controller input in plh-bridge "
-            "(releasing any held keys/buttons/sticks). For per-guest control when multiple guests are connected, "
-            "use Open Parsec UI."
+            "Toggles immediately allow or block remote Keyboard, Mouse, Controller, and individual Gamepad 1..4 "
+            "slots in plh-bridge (releasing any held keys/buttons/sticks). A dot (●) marks a currently plugged pad."
         )
         self.perm_info.setWordWrap(True)
         pv.addWidget(self.perm_info)
@@ -777,16 +907,38 @@ class Settings(QDialog):
         # Connected clients table
         cli_box = QGroupBox("Connected Clients")
         cv = QVBoxLayout(cli_box)
-        self.clients_table = QTableWidget(0, 3)
-        self.clients_table.setHorizontalHeaderLabels(["Client", "Connected since", "Status"])
+        self.clients_table = QTableWidget(0, 4)
+        self.clients_table.setHorizontalHeaderLabels(["Client", "Connected since", "Status", "Action"])
         self.clients_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.clients_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.clients_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.clients_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
         self.clients_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.clients_table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.clients_table.setMaximumHeight(160)
+        self.clients_table.setMaximumHeight(150)
         cv.addWidget(self.clients_table)
         lay.addWidget(cli_box)
+
+        # PipeWire Audio Isolation card
+        iso_box = QGroupBox("PipeWire Audio Isolation (exclude Discord / voice chat from stream)")
+        iv = QVBoxLayout(iso_box)
+        ih = QHBoxLayout()
+        self.audio_iso_status_label = QLabel("Status: inactive")
+        ih.addWidget(self.audio_iso_status_label, 1)
+        self.btn_audio_iso_enable = QPushButton("Enable Isolated Sink")
+        self.btn_audio_iso_enable.clicked.connect(lambda: self._set_audio_isolate(True))
+        ih.addWidget(self.btn_audio_iso_enable)
+        self.btn_audio_iso_disable = QPushButton("Disable Isolated Sink")
+        self.btn_audio_iso_disable.clicked.connect(lambda: self._set_audio_isolate(False))
+        ih.addWidget(self.btn_audio_iso_disable)
+        iv.addLayout(ih)
+        iso_tip = QLabel(
+            "Tip: Route games to \"Parsec Stream Audio\" in KDE Audio Volume (Applications tab) so Parsec "
+            "captures only game audio while Discord/voice stays on your headset/speakers."
+        )
+        iso_tip.setWordWrap(True)
+        iv.addWidget(iso_tip)
+        lay.addWidget(iso_box)
 
         # Host components status
         comp_box = QGroupBox("Host Components")
@@ -797,8 +949,198 @@ class Settings(QDialog):
             self.status_rows[name] = row
             self.status.addRow(label, row)
         lay.addWidget(comp_box)
+        lay.addStretch(1)
 
+        scroll.setWidget(container)
+        outer.addWidget(scroll, 1)
         self.tabs.addTab(tab, "Clients & Session")
+
+    # ------------------------------------------------------------------ Tab 1b: Live Stats & Telemetry
+    def _build_live_stats_tab(self):
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+
+        # Card 1: Parsec stream metrics from log.txt
+        parsec_box = QGroupBox("Parsec Stream Metrics (live from log.txt)")
+        pf = QFormLayout(parsec_box)
+        self.lbl_stat_stream = QLabel("-")
+        self.lbl_stat_fps = QLabel("-")
+        self.lbl_stat_latency = QLabel("-")
+        self.lbl_stat_bitrate = QLabel("-")
+        self.lbl_stat_network = QLabel("-")
+        pf.addRow("Stream Status:", self.lbl_stat_stream)
+        pf.addRow("FPS / Drops:", self.lbl_stat_fps)
+        pf.addRow("Encode / Decode Latency (L):", self.lbl_stat_latency)
+        pf.addRow("Current / Target Bitrate (B):", self.lbl_stat_bitrate)
+        pf.addRow("Network Packet Loss / Congestion (N):", self.lbl_stat_network)
+        lay.addWidget(parsec_box)
+
+        # Card 2: Native Linux Bridge encoder & capture telemetry
+        enc_box = QGroupBox("Linux Bridge Encoder & Capture (plh-bridge)")
+        ef = QFormLayout(enc_box)
+        self.lbl_enc_backend = QLabel("-")
+        self.lbl_enc_codec = QLabel("-")
+        self.lbl_enc_res = QLabel("-")
+        self.lbl_enc_dmabuf = QLabel("-")
+        self.lbl_enc_timing = QLabel("-")
+        self.lbl_enc_totals = QLabel("-")
+        self.lbl_enc_caps = QLabel("-")
+        self.lbl_enc_caps.setWordWrap(True)
+        ef.addRow("Backend & Sessions:", self.lbl_enc_backend)
+        ef.addRow("Active Codec & HDR:", self.lbl_enc_codec)
+        ef.addRow("Resolution & FPS:", self.lbl_enc_res)
+        ef.addRow("Zero-Copy DMA-BUF Ratio:", self.lbl_enc_dmabuf)
+        ef.addRow("Last Encode / Upload Time:", self.lbl_enc_timing)
+        ef.addRow("Total Encoded:", self.lbl_enc_totals)
+        ef.addRow("Hardware Capabilities:", self.lbl_enc_caps)
+        lay.addWidget(enc_box)
+
+        foot = QHBoxLayout()
+        foot.addWidget(QLabel("Auto-refreshes every 1.5 s while this window is visible (paused when hidden)."))
+        foot.addStretch(1)
+        b_ref = QPushButton("Refresh now")
+        b_ref.clicked.connect(self.refresh_telemetry)
+        foot.addWidget(b_ref)
+        lay.addLayout(foot)
+        lay.addStretch(1)
+
+        self.tabs.addTab(tab, "Live Stats")
+
+    def refresh_telemetry(self):
+        # 1. Parsec log.txt live stream stats
+        pstats = read_latest_parsec_stats()
+        if pstats is None:
+            self.lbl_stat_stream.setText('<span style="color:#8a8a8a">●</span> Idle (no active stream stats in log.txt)')
+            self.lbl_stat_fps.setText("-")
+            self.lbl_stat_latency.setText("-")
+            self.lbl_stat_bitrate.setText("-")
+            self.lbl_stat_network.setText("-")
+        else:
+            ts = f" ({pstats['timestamp']})" if pstats["timestamp"] else ""
+            self.lbl_stat_stream.setText(f'<span style="color:#27ae60">●</span> Active{ts}')
+            drop_col = "#da4453" if pstats["drops"] > 0 else "#27ae60"
+            self.lbl_stat_fps.setText(
+                f"<b>{pstats['fps']:.1f} fps</b> — <span style=\"color:{drop_col}\">{pstats['drops']} drops</span>"
+            )
+            self.lbl_stat_latency.setText(f"{pstats['latency']} ms")
+            self.lbl_stat_bitrate.setText(
+                f"<b>{pstats['bitrate_mbps']:.1f}</b> / {pstats['bitrate_target_mbps']:.1f} Mbps"
+            )
+            net_parts = pstats["network_parts"]
+            net_bad = any(x > 0 for x in net_parts)
+            net_col = "#f67400" if net_bad else "#27ae60"
+            self.lbl_stat_network.setText(f'<span style="color:{net_col}">{pstats["network"]}</span>')
+
+        # 2. plh-bridge encoder telemetry & caps
+        estats = plhbridge.get_enc_stats()
+        if estats is None:
+            self.lbl_enc_backend.setText('<span style="color:#8a8a8a">●</span> plh-bridge offline or encoder unavailable')
+            self.lbl_enc_codec.setText("-")
+            self.lbl_enc_res.setText("-")
+            self.lbl_enc_dmabuf.setText("-")
+            self.lbl_enc_timing.setText("-")
+            self.lbl_enc_totals.setText("-")
+            self._enc_caps_cache = None
+            self.lbl_enc_caps.setText("-")
+        else:
+            backend = estats["backend"] or "unknown"
+            sess = estats["active_sessions"]
+            if sess > 0:
+                self.lbl_enc_backend.setText(
+                    f'<span style="color:#27ae60">●</span> <b>{backend}</b> ({sess} active session{"s" if sess != 1 else ""})'
+                )
+            else:
+                self.lbl_enc_backend.setText(
+                    f'<span style="color:#3daee9">●</span> <b>{backend}</b> (idle — 0 active sessions)'
+                )
+
+            hdr_badge = (
+                ' <span style="background-color:#8e44ad; color:white; padding:1px 6px; font-weight:bold;">HDR10</span>'
+                if estats["hdr10"]
+                else " (SDR 8-bit)"
+            )
+            self.lbl_enc_codec.setText(f"<b>{estats['codec']}</b>{hdr_badge}" if sess or estats["frames_encoded"] else "-")
+
+            if estats["width"] and estats["height"]:
+                fps_val = (estats["fps_num"] / estats["fps_den"]) if estats["fps_den"] else float(estats["fps_num"])
+                br_txt = f" — {estats['bitrate_mbps']:.1f} Mbps target" if estats["bitrate_mbps"] > 0 else ""
+                self.lbl_enc_res.setText(f"{estats['width']}x{estats['height']} @ {fps_val:.1f} fps{br_txt}")
+            else:
+                self.lbl_enc_res.setText("-")
+
+            total_f = estats["frames_encoded"]
+            dma_f = estats["dmabuf_frames"]
+            shm_f = estats["shm_frames"]
+            if total_f > 0:
+                ratio = (100.0 * dma_f) / total_f
+                if estats["dmabuf_active"] or ratio >= 99.0:
+                    self.lbl_enc_dmabuf.setText(
+                        f'<span style="color:#27ae60"><b>{ratio:.1f}%</b></span> '
+                        f"({dma_f:,} DMA-BUF / {shm_f:,} SHM)"
+                    )
+                else:
+                    self.lbl_enc_dmabuf.setText(
+                        f'<span style="color:#f67400"><b>{ratio:.1f}%</b></span> '
+                        f"({dma_f:,} DMA-BUF / {shm_f:,} SHM)"
+                    )
+            else:
+                state_txt = "ready (DMA-BUF active)" if estats["dmabuf_active"] else "0 frames yet"
+                self.lbl_enc_dmabuf.setText(state_txt)
+
+            self.lbl_enc_timing.setText(
+                f"{estats['last_encode_ms']:.2f} ms encode / {estats['last_upload_ms']:.2f} ms upload"
+            )
+            mb = estats["bytes_encoded"] / (1024.0 * 1024.0)
+            self.lbl_enc_totals.setText(f"{total_f:,} frames ({mb:.1f} MB)")
+
+            if self._enc_caps_cache is None:
+                self._enc_caps_cache = plhbridge.get_enc_caps()
+            caps = self._enc_caps_cache
+            if caps is not None:
+                feats = []
+                if caps["h264"]:
+                    w, h = caps["h264_max"]
+                    feats.append(f"H.264 ({w}x{h})" if w and h else "H.264")
+                if caps["hevc"]:
+                    w, h = caps["hevc_max"]
+                    feats.append(f"HEVC ({w}x{h})" if w and h else "HEVC")
+                if caps["av1"]:
+                    w, h = caps["av1_max"]
+                    feats.append(f"AV1 ({w}x{h})" if w and h else "AV1")
+                feats.append("HDR10" if caps["hdr10"] else "SDR-only")
+                dev = f" — {caps['device']}" if caps["device"] else ""
+                self.lbl_enc_caps.setText(", ".join(feats) + dev)
+            else:
+                self.lbl_enc_caps.setText("unavailable")
+
+    def _refresh_audio_isolate_status(self):
+        st = audio_isolate_status()
+        if st == "active":
+            self.audio_iso_status_label.setText(
+                '<span style="color:#27ae60">●</span> Status: <b>active</b> (<code>plh_parsec_stream</code>)'
+            )
+            self.btn_audio_iso_enable.setEnabled(False)
+            self.btn_audio_iso_disable.setEnabled(True)
+        else:
+            self.audio_iso_status_label.setText('<span style="color:#8a8a8a">●</span> Status: inactive')
+            self.btn_audio_iso_enable.setEnabled(True)
+            self.btn_audio_iso_disable.setEnabled(False)
+
+    def _set_audio_isolate(self, enable):
+        cmd = "setup" if enable else "teardown"
+        try:
+            r = subprocess.run([AUDIO_ISOLATE_SCRIPT, cmd], capture_output=True, text=True, timeout=3.0)
+            if r.returncode == 0:
+                if enable:
+                    self.note.setText("Isolated PipeWire sink 'plh_parsec_stream' enabled.")
+                else:
+                    self.note.setText("Isolated PipeWire sink disabled and unloaded.")
+            else:
+                err = (r.stderr or r.stdout or "").strip() or f"exit {r.returncode}"
+                self.note.setText(f"Audio isolation {cmd} failed: {err}")
+        except (OSError, subprocess.SubprocessError) as e:
+            self.note.setText(f"Audio isolation {cmd} failed: {e}")
+        self._refresh_audio_isolate_status()
 
     def _approve_pending(self):
         if hasattr(self.tray, "approve_pending"):
@@ -812,6 +1154,26 @@ class Settings(QDialog):
         else:
             run_host("kick")
 
+    def _apply_perm_widgets(self, enabled):
+        for btn, key, label in (
+            (self.btn_perm_kbd, "keyboard", "Keyboard"),
+            (self.btn_perm_mouse, "mouse", "Mouse"),
+            (self.btn_perm_pad, "gamepad", "Controller"),
+        ):
+            btn.setEnabled(enabled)
+            btn.setChecked(bool(self._perm_state.get(key, True)))
+            _style_perm_button(btn, label, bool(self._perm_state.get(key, True)))
+
+        pads = self._perm_state.get("pads") or [True, True, True, True]
+        plugged = self._perm_state.get("pads_plugged") or [False, False, False, False]
+        global_pad_on = bool(self._perm_state.get("gamepad", True))
+        for i, btn in enumerate(self.btn_perm_pads):
+            allowed = bool(pads[i]) if i < len(pads) else True
+            is_plug = bool(plugged[i]) if i < len(plugged) else False
+            btn.setEnabled(enabled)
+            btn.setChecked(allowed)
+            _style_pad_slot_button(btn, i, allowed, is_plug, global_pad_on)
+
     def _refresh_perms_from_bridge(self):
         perms = plhbridge.get_input_perms()
         if perms is not None:
@@ -819,31 +1181,25 @@ class Settings(QDialog):
             enabled = True
         else:
             enabled = False
-        for btn, key, label in (
-            (self.btn_perm_kbd, "keyboard", "Keyboard"),
-            (self.btn_perm_mouse, "mouse", "Mouse"),
-            (self.btn_perm_pad, "gamepad", "Controller"),
-        ):
-            btn.setEnabled(enabled)
-            btn.setChecked(self._perm_state[key])
-            _style_perm_button(btn, label, self._perm_state[key])
+        self._apply_perm_widgets(enabled)
 
     def _on_perm_toggle(self):
         kbd = self.btn_perm_kbd.isChecked()
         mouse = self.btn_perm_mouse.isChecked()
         pad = self.btn_perm_pad.isChecked()
-        res = plhbridge.set_input_perms(keyboard=kbd, mouse=mouse, gamepad=pad)
+        pads = [b.isChecked() for b in self.btn_perm_pads]
+        res = plhbridge.set_input_perms(keyboard=kbd, mouse=mouse, gamepad=pad, pads=pads)
         if res is None:
             self.note.setText("Could not update input permissions (plh-bridge not running or input service disabled).")
             self._refresh_perms_from_bridge()
             return
         self._perm_state = res
-        _style_perm_button(self.btn_perm_kbd, "Keyboard", res["keyboard"])
-        _style_perm_button(self.btn_perm_mouse, "Mouse", res["mouse"])
-        _style_perm_button(self.btn_perm_pad, "Controller", res["gamepad"])
+        self._apply_perm_widgets(True)
+        pad_summary = " ".join(f"P{i + 1}:{'ON' if res['pads'][i] else 'OFF'}" for i in range(4))
         self.note.setText(
             f"Live input permissions updated: Keyboard={'ON' if res['keyboard'] else 'BLOCKED'}, "
-            f"Mouse={'ON' if res['mouse'] else 'BLOCKED'}, Controller={'ON' if res['gamepad'] else 'BLOCKED'}."
+            f"Mouse={'ON' if res['mouse'] else 'BLOCKED'}, Controller={'ON' if res['gamepad'] else 'BLOCKED'} "
+            f"({pad_summary})."
         )
 
     # ------------------------------------------------------------------ Tab 2: Parsec config.json
@@ -1479,6 +1835,9 @@ class Settings(QDialog):
             self.clients_table.setItem(r, 0, QTableWidgetItem(peer))
             self.clients_table.setItem(r, 1, QTableWidgetItem(since or "-"))
             self.clients_table.setItem(r, 2, QTableWidgetItem("Connected"))
+            b_manage = QPushButton("Manage in Parsec UI")
+            b_manage.clicked.connect(lambda _c=False: run_host("open"))
+            self.clients_table.setCellWidget(r, 3, b_manage)
         self.btn_kick.setEnabled(bool(connected_peers) or bool(getattr(self.tray, "client", False)))
 
         known_peers = getattr(self.tray, "known_peers", {})
@@ -1490,6 +1849,8 @@ class Settings(QDialog):
             self.peers_table.setItem(r, 2, QTableWidgetItem(ev))
 
         self._refresh_perms_from_bridge()
+        self._refresh_audio_isolate_status()
+        self.refresh_telemetry()
 
 
 class Tray:

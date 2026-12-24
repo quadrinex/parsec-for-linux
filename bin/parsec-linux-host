@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Starts, stops and describes the Parsec host under Wine.
-# Usage : parsec-linux-host start|stop|restart|run|status|open|approve|kick|ignore|hotkey|config|tray|enable|disable|launcher add|remove
+# Usage : parsec-linux-host start|stop|restart|run|status|open|approve|kick|ignore|hotkey|audio-isolate|config|tray|enable|disable|launcher add|remove
 set -u
 ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 UNIT=parsec-linux-host.service
@@ -169,6 +169,7 @@ stop() {
     plh_host_bridge_stop
     local pid
     for pid in $(plh_stray_bridges); do kill "$pid" 2>/dev/null; done
+    "$ROOT/runtime/audio-isolate.sh" teardown >/dev/null 2>&1 || true
     return 0
 }
 
@@ -492,6 +493,10 @@ case "${1:-}" in
         fi
         send_parsec_hotkey "$(resolve_parsec_hotkey "$2" "")"
         ;;
+    audio-isolate)
+        shift
+        exec "$ROOT/runtime/audio-isolate.sh" "$@"
+        ;;
     tray) ensure_tray ;;
     launcher) launcher "${2:-}" ;;
     enable)
@@ -510,5 +515,5 @@ case "${1:-}" in
         systemctl --user daemon-reload
         ;;
     config|ui|gui) open_config ;;
-    *) echo "usage : $0 start|stop|restart|run|status|open|approve|kick|ignore|hotkey|config|tray|enable|disable|launcher add|remove" >&2; exit 2 ;;
+    *) echo "usage : $0 start|stop|restart|run|status|open|approve|kick|ignore|hotkey|audio-isolate|config|tray|enable|disable|launcher add|remove" >&2; exit 2 ;;
 esac
