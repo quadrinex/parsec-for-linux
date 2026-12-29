@@ -6,7 +6,7 @@
 #
 # Usage:
 #   curl -fsSL https://github.com/quadrinex/parsec-for-linux/releases/latest/download/install-release.sh | bash
-#   curl -fsSL ... | bash -s -- --enable
+#   curl -fsSL ... | bash -s -- --no-enable
 set -euo pipefail
 
 REPO="${PLH_GITHUB_REPO:-quadrinex/parsec-for-linux}"

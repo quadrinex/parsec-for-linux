@@ -4,14 +4,14 @@
 # sets up the isolated Wine + DXVK + Parsec prefix, installs our DXGI/AMF shims, and
 # registers the desktop launcher. Each system change is undone by uninstall.sh. Idempotent.
 #
-# Usage: ./install.sh [--dry-run] [--system-only] [--no-sudo] [--prebuilt-pe] [--enable]
+# Usage: ./install.sh [--dry-run] [--system-only] [--no-sudo] [--prebuilt-pe] [--enable|--no-enable]
 set -euo pipefail
 
 DRY=0
 SYSTEM_ONLY=0
 NO_SUDO=0
 PREBUILT_PE=0
-DO_ENABLE=0
+DO_ENABLE=1
 for a in "$@"; do
   case "$a" in
     --dry-run) DRY=1 ;;
@@ -19,8 +19,9 @@ for a in "$@"; do
     --no-sudo) NO_SUDO=1 ;;
     --prebuilt-pe) PREBUILT_PE=1 ;;
     --enable) DO_ENABLE=1 ;;
+    --no-enable) DO_ENABLE=0 ;;
     -h|--help)
-      echo "Usage: $0 [--dry-run] [--system-only] [--no-sudo] [--prebuilt-pe] [--enable]"
+      echo "Usage: $0 [--dry-run] [--system-only] [--no-sudo] [--prebuilt-pe] [--enable|--no-enable]"
       exit 0
       ;;
     *) echo "unknown option: $a" >&2; exit 2 ;;
@@ -169,7 +170,14 @@ run ln -sfn "$HERE/bin/parsec-linux-host" "$LOCAL_BIN/parsec-linux-host"
 run ln -sfn "$HERE/bin/parsec-tray" "$LOCAL_BIN/parsec-tray"
 
 if [ "$DO_ENABLE" = 1 ] && command -v systemctl >/dev/null 2>&1; then
-  run "$HERE/bin/parsec-linux-host" enable
+  if [ "$DRY" = 1 ]; then
+    run "$HERE/bin/parsec-linux-host" enable
+  else
+    "$HERE/bin/parsec-linux-host" enable || {
+      echo "warning: systemd --user unavailable; falling back to desktop launcher only" >&2
+      "$HERE/bin/parsec-linux-host" launcher add
+    }
+  fi
 else
   run "$HERE/bin/parsec-linux-host" launcher add
 fi
@@ -179,4 +187,4 @@ echo "Installation complete!"
 echo "  Start host:         $HERE/bin/parsec-linux-host start"
 echo "  Open Parsec login:  $HERE/bin/parsec-linux-host open"
 echo "  Control Center UI:  $HERE/bin/parsec-tray --settings"
-echo "  Autostart (systemd):$HERE/bin/parsec-linux-host enable"
+echo "  Disable autostart:  $HERE/bin/parsec-linux-host disable"

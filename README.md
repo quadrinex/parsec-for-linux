@@ -28,16 +28,16 @@ Parsec's binaries are never modified, and your system Wine (`~/.wine`) is never 
 
 ### Option 1 — One-line Release Installer (recommended)
 
-Downloads the latest release archive (which includes distro-independent prebuilt Windows PE binaries), verifies `SHA256SUMS.txt`, installs distro packages, compiles native `plh-bridge` against your exact system libraries, and sets up the Wine + DXVK + Parsec prefix:
+Downloads the latest release archive (which includes distro-independent prebuilt Windows PE binaries), verifies `SHA256SUMS.txt`, installs distro packages, compiles native `plh-bridge` against your exact system libraries, sets up the Wine + DXVK + Parsec prefix, and enables automatic session startup (`systemd --user`) by default:
 
 ```sh
 curl -fsSL https://github.com/quadrinex/parsec-for-linux/releases/latest/download/install-release.sh | bash
 ```
 
-To also enable automatic startup with your desktop session (`systemd --user`):
+To install without enabling automatic startup at login:
 
 ```sh
-curl -fsSL https://github.com/quadrinex/parsec-for-linux/releases/latest/download/install-release.sh | bash -s -- --enable
+curl -fsSL https://github.com/quadrinex/parsec-for-linux/releases/latest/download/install-release.sh | bash -s -- --no-enable
 ```
 
 ### Option 2 — From a Git Clone or Release Tarball
@@ -46,10 +46,10 @@ curl -fsSL https://github.com/quadrinex/parsec-for-linux/releases/latest/downloa
 git clone https://github.com/quadrinex/parsec-for-linux.git
 cd parsec-for-linux
 ./install.sh --dry-run   # preview what will be done
-./install.sh             # install dependencies, udev rule, build, prefix, DXGI/AMF shims, launcher
+./install.sh             # install dependencies, udev rule, build, prefix, DXGI/AMF shims, autostart & launcher
 ```
 
-Supported package managers in `install.sh`: `pacman` (Arch/Manjaro/EndeavourOS/CachyOS), `apt-get` (Debian/Ubuntu/Mint/Pop!_OS), `dnf` (Fedora/Nobara/RHEL), `zypper` (openSUSE), `xbps-install` (Void), and `apk` (Alpine). Flags: `--dry-run`, `--system-only`, `--no-sudo`, `--prebuilt-pe`, `--enable`.
+Supported package managers in `install.sh`: `pacman` (Arch/Manjaro/EndeavourOS/CachyOS), `apt-get` (Debian/Ubuntu/Mint/Pop!_OS), `dnf` (Fedora/Nobara/RHEL), `zypper` (openSUSE), `xbps-install` (Void), and `apk` (Alpine). Flags: `--dry-run`, `--system-only`, `--no-sudo`, `--prebuilt-pe`, `--no-enable`.
 
 ### Option 3 — Arch Linux `PKGBUILD`
 
