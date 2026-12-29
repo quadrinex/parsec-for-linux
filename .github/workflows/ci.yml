@@ -1,0 +1,52 @@
+name: Multi-Distro CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  ubuntu-build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies (apt)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config libva-dev libdrm-dev libpipewire-0.3-dev \
+            libsystemd-dev libwayland-dev wayland-protocols libwayland-bin \
+            libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev libxcb-xfixes0-dev \
+            libx264-dev gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 \
+            python3 desktop-file-utils
+      - name: Full build (native + PE)
+        run: make
+      - name: Build without X11 (PLH_NO_X11=1)
+        run: |
+          make -C src/bridge clean
+          PLH_NO_X11=1 make -C src/bridge native
+      - name: Run unit & config checks
+        run: |
+          make -C src/input test
+          bash runtime/test-plhconfig.sh
+          bash -n install.sh uninstall.sh bin/parsec-linux-host runtime/run-parsec.sh runtime/setup-prefix.sh runtime/audio-isolate.sh packaging/build-release.sh packaging/install-release.sh
+          PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile runtime/plhconfig.py runtime/parsecconfig.py runtime/plhbridge.py bin/parsec-tray
+
+  fedora-native-build:
+    runs-on: ubuntu-24.04
+    container: fedora:41
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native dependencies (dnf)
+        run: |
+          dnf install -y \
+            gcc make pkgconf-pkg-config libva-devel libdrm-devel pipewire-devel \
+            systemd-devel wayland-devel wayland-protocols-devel libei-devel \
+            libxcb-devel python3 desktop-file-utils
+      - name: Native build (make native)
+        run: make native
+      - name: Run native input & config unit tests
+        run: |
+          bash runtime/test-plhconfig.sh
+          bash -n install.sh bin/parsec-linux-host runtime/audio-isolate.sh

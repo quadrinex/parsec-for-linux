@@ -2,9 +2,13 @@
 MODULES := src/bridge src/capture src/encode src/input src/audio src/clipboard
 MINGW_CC ?= x86_64-w64-mingw32-gcc
 
-.PHONY: all amf runtime test test-full clean $(MODULES)
+.PHONY: all native amf runtime test test-full clean $(MODULES)
 
 all: $(MODULES) amf runtime
+
+# Builds native Linux binaries only (used with prebuilt PE DLLs/EXEs from a release tarball).
+native:
+	$(MAKE) -C src/bridge native
 
 amf: src/encode
 	$(MAKE) -C src/encode amf

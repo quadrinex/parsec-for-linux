@@ -56,8 +56,19 @@ if [ ! -f "$PLH_DL/parsec-windows.exe" ]; then
     mv "$PLH_DL/parsec-windows.exe.part" "$PLH_DL/parsec-windows.exe"
 fi
 
-# wine-plh: wine-staging + project fixes (ntdll), rebuilt only when the patches change
-"$PLH_RUNTIME/build-wine-plh.sh"
+# wine-plh: wine-staging + project fixes (ntdll, wtsapi32, winhttp, user32), rebuilt only when patches change.
+# Falls back to stock Kron4ek wine-staging if mingw-w64 or build tools are absent on the host distro.
+if [ "${PLH_WINE_FLAVOR:-plh}" = plh ]; then
+    if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1 && command -v i686-w64-mingw32-gcc >/dev/null 2>&1; then
+        "$PLH_RUNTIME/build-wine-plh.sh" || {
+            echo "!! warning: build-wine-plh.sh failed; falling back to stock wine-staging" >&2
+            export PLH_WINE_FLAVOR=staging
+        }
+    else
+        echo ">> mingw-w64 (64+32-bit) not installed; using stock wine-staging (install mingw-w64 for wine-plh patches)" >&2
+        export PLH_WINE_FLAVOR=staging
+    fi
+fi
 . "$PLH_RUNTIME/env.sh"
 echo ">> wine: $WINE $("$WINE" --version)  prefix: $WINEPREFIX"
 case "$("$WINE" --version)" in *Staging*) ;; *) echo "!! this is not wine-staging" >&2; exit 1;; esac

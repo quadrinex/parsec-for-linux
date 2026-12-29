@@ -42,9 +42,11 @@ PE_OBJS := \
 
 all: $(B)/plh-bridge $(B)/plh-captest $(B)/plh-captest.exe $(B)/proto-sizes $(B)/proto-sizes.exe $(B)/afunix-probe.exe $(B)/vout-probe $(B)/plh-vout-test dxgi-proxy
 
+native: $(B)/plh-bridge $(B)/plh-captest $(B)/proto-sizes $(B)/vout-probe $(B)/plh-vout-test
+.PHONY: native dxgi-proxy
+
 dxgi-proxy:
 	$(MAKE) -C $(ROOT)/src/capture/dxgi ROOT=$(ROOT)
-.PHONY: dxgi-proxy
 
 .SECONDARY: $(WLGEN_C) $(WLGEN_H)
 

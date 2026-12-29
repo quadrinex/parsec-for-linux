@@ -9,6 +9,8 @@ runtime/prefix/
 runtime/downloads/
 runtime/traces/
 runtime/config.env
+runtime/.config.env.lock
+dist/
 __pycache__/
 .claude/
 DONE

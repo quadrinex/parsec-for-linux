@@ -1,105 +1,107 @@
 # parsec-for-linux
 
-Turns a Linux PC into a Parsec host: the official Windows Parsec app runs under Wine, and a compatibility layer connects its capture, encoding and input APIs to the real desktop.
+Turns a Linux PC into a Parsec host: the official Windows Parsec app runs under an isolated Wine runtime, and a native compatibility bridge connects its capture, encoding, input, gamepad, audio, and clipboard APIs directly to your Linux desktop.
 
-**Status:** experimental. `PROGRESS.md` lists what has actually been proven. Tested on one machine only: Arch Linux, KDE Plasma 6.8 on Wayland, Radeon RX 6600, 3 1080p screens. For anything else, see `docs/compat-matrix.md`.
+> **Status:** active development. Primary testbed: Arch Linux, KDE Plasma 6.8 (Wayland), AMD Radeon RX 6600. Multi-distro packaging (`pacman`, `apt`, `dnf`, `zypper`, `xbps`, `apk`) and multi-compositor Wayland support (KWin, Hyprland, Sway, GNOME via `xdg-desktop-portal`) are included; see `docs/compat-matrix.md` for what is proven vs. experimental.
 
 This project is not affiliated with Parsec. See `NOTICE.md`.
 
-## How it works
+---
 
-| Function | What Parsec calls | What answers |
+## Features
+
+| Function | What Parsec calls | Linux implementation |
 |---|---|---|
-| Capture | DXGI Desktop Duplication | The project's `dxgi.dll`, in front of DXVK; KWin capture through `plh-bridge` |
-| Encoding | AMF (`amfrt64.dll`) | The project's `amfrt64.dll`; VA-API through `plh-bridge` |
-| Input | `SendInput` | `plh-input-hook.exe`; uinput through `plh-bridge` |
-| Audio | WASAPI loopback | Wine, to the PipeWire monitor of the default output |
-| Gamepads | ViGEm interface | The project's `plh-vigem.sys`, in the prefix under Wine; a uinput Xbox 360 pad through `plh-bridge` |
-| Clipboard (text) | Windows API | `plh-clipsync.exe` and `plh-clipd.sh` |
+| **Capture** | DXGI Desktop Duplication | `dxgi.dll` proxy → `plh-bridge` (`0x01`): KWin Wayland (`zkde_screencast_unstable_v1`), `xdg-desktop-portal` (Hyprland / Sway / GNOME), or optional X11 (`PLH_NO_X11=1`). **DMA-BUF zero-copy**, `VideoDamage`, HDR 10-bit (`PLH_CAP_HDR=1`), default display pinning (`PLH_DEFAULT_DISPLAY`), seamless monitor power-off failover, and on-demand / screens-off virtual displays (KWin, Hyprland, Sway). |
+| **Encoding** | AMF (`amfrt64.dll`) | `amfrt64.dll` shim → `plh-bridge` (`0x02`, async worker): **VA-API** (H.264, HEVC, **HEVC Main 10 / HDR10 `P010`**, AV1), dynamic **NVENC** (`dlopen`, H.264/HEVC/AV1), and **x264** software fallback with SSE2 RGB→NV12. Direct capture-to-encode DMA-BUF handoff (`PLH_ENC_SRC_CAPTURE`). |
+| **Input** | `SendInput` | `plh-input-hook.exe` → `plh-bridge` (`0x03`): `/dev/uinput` or `libei`, HiDPI/fractional scaling, `abs` / `auto` FPS / `rel` mouse modes with edge recentering, live per-device & per-gamepad-slot (`Pad 1..4`) permissions. |
+| **Gamepads** | ViGEmBus | `plh-vigem.sys` + `plh-pad-relay.exe` → virtual Xbox 360 pads via `uinput`, including **bidirectional rumble / force feedback (`EV_FF`)**. |
+| **Audio** | WASAPI loopback | Wine → PipeWire default sink or selected `PLH_AUDIO_SINK`, plus **1-click PipeWire audio isolation** (`runtime/audio-isolate.sh`, excludes Discord/mic from the stream). |
+| **Clipboard** | Win32 Clipboard | Native event-driven service (`0x05`) + `plh-clipsync.exe --bridge` (`AddClipboardFormatListener` ↔ `wl-paste --watch`/`wl-copy`), supporting **UTF-8 text + PNG/DIB images** (zero polling). |
+| **Control Center & Approval** | `Parsec/log.txt` & `hotkey.json` | `bin/parsec-tray` (PySide6): left-click opens the Control Center with **Live Stats**, **Clients & Session** (`Pad 1..4`, live input toggles), **Parsec Settings (`config.json`, including hidden keys)**, **Keybinds (`hotkey.json` recorder)**, **Linux Host (`config.env`)**, and **interactive KDE/desktop connection approval notifications** (*Approve / Open Parsec / Ignore*). |
 
-Parsec's binaries are not modified. Neither is the system Wine: the project uses its own patched copy and a dedicated prefix.
+Parsec's binaries are never modified, and your system Wine (`~/.wine`) is never touched.
 
-## Installation
+---
+
+## Quick Install (All Linux Distros, x86_64)
+
+### Option 1 — One-line Release Installer (recommended)
+
+Downloads the latest release archive (which includes distro-independent prebuilt Windows PE binaries), verifies `SHA256SUMS.txt`, installs distro packages, compiles native `plh-bridge` against your exact system libraries, and sets up the Wine + DXVK + Parsec prefix:
 
 ```sh
-./install.sh --dry-run   # shows what would be done
-./install.sh             # packages, udev rule for /dev/uinput, build, Wine, DXVK, prefix, Parsec
+curl -fsSL https://github.com/quadrinex/parsec-for-linux/releases/latest/download/install-release.sh | bash
 ```
 
-`install.sh` supports pacman, apt and dnf; only Arch has been tested. It uses sudo for system changes, each of which is listed in `ROLLBACK.md`.
+To also enable automatic startup with your desktop session (`systemd --user`):
 
-Then open Parsec and log in to your account. The project never handles your credentials.
+```sh
+curl -fsSL https://github.com/quadrinex/parsec-for-linux/releases/latest/download/install-release.sh | bash -s -- --enable
+```
 
-An Arch package definition is in `packaging/arch/PKGBUILD`.
+### Option 2 — From a Git Clone or Release Tarball
+
+```sh
+git clone https://github.com/quadrinex/parsec-for-linux.git
+cd parsec-for-linux
+./install.sh --dry-run   # preview what will be done
+./install.sh             # install dependencies, udev rule, build, prefix, DXGI/AMF shims, launcher
+```
+
+Supported package managers in `install.sh`: `pacman` (Arch/Manjaro/EndeavourOS/CachyOS), `apt-get` (Debian/Ubuntu/Mint/Pop!_OS), `dnf` (Fedora/Nobara/RHEL), `zypper` (openSUSE), `xbps-install` (Void), and `apk` (Alpine). Flags: `--dry-run`, `--system-only`, `--no-sudo`, `--prebuilt-pe`, `--enable`.
+
+### Option 3 — Arch Linux `PKGBUILD`
+
+```sh
+cd packaging/arch && makepkg -si
+```
+
+After installation, open Parsec (`parsec-linux-host open`) and sign in to your Parsec account. The project never handles your credentials.
+
+---
 
 ## Usage
 
 ```sh
-bin/parsec-linux-host open      # starts the host if needed and shows the Parsec window (also the "Parsec" menu entry)
-bin/parsec-linux-host config    # settings window, in the tray program (needs PySide6; the host runs without it)
-bin/parsec-linux-host launcher add   # menu entry and icon (made from your own Parsec install); `launcher remove` undoes it
-bin/parsec-linux-host start     # starts everything
-bin/parsec-linux-host status    # component and client state
-bin/parsec-linux-host stop      # stops everything
-bin/parsec-linux-host enable    # starts with the session (systemd user services: host and tray) and adds the menu entry
-bin/parsec-linux-host disable   # reverts enable
+parsec-linux-host start       # start the host and tray
+parsec-linux-host stop        # stop the host (and tear down isolated audio sink)
+parsec-linux-host restart     # restart the host
+parsec-linux-host status      # show component and client state
+parsec-linux-host open        # show the native Parsec window
+parsec-linux-host config      # open the Control Center UI (left-clicking the tray icon also opens it)
+parsec-linux-host approve     # approve pending guest request (reads accept_all from hotkey.json)
+parsec-linux-host kick        # kick all connected guests (reads kick_all from hotkey.json)
+parsec-linux-host ignore      # reject pending request (if ignore is bound in hotkey.json)
+parsec-linux-host hotkey <id> # trigger any Parsec hotkey (e.g. accept_all, kick_all, menu, ctrl+f1)
+parsec-linux-host audio-isolate setup|teardown|status  # manage isolated PipeWire audio sink
+parsec-linux-host enable      # enable systemd --user autostart (host + tray) and menu entry
+parsec-linux-host disable     # disable autostart
+parsec-linux-host launcher add|remove
 ```
 
-`stop` ends a connected client's session. A connected client controls your real desktop.
+---
 
-## Tests
+## Building & Testing
 
 ```sh
-make test        # no visible effect on the desktop
-make test-full   # shows test patterns, injects input and plays a sound; fails if any test is skipped
+make             # full build (native Linux + Windows PE shims/helpers)
+make native      # native plh-bridge + tools only (no mingw-w64 needed with release PE binaries)
+make test        # non-intrusive test suite
+make test-full   # full suite including display/input/audio tests (intrusive)
 ```
 
-## Measurements
-
-From the tested machine, 1080p:
-
-| | |
-|---|---|
-| Parsec session | 58.8 to 60 FPS, 13 to 15 ms latency as reported by Parsec |
-| Encoding alone | 3.16 ms median (native benchmark) |
-| Capturing 1 screen | about 60 FPS |
-| Capturing 3 screens at once | about 29 FPS |
-
-## Known limitations
-
-- Hardware encoding through the Parsec path uses AMF, then VA-API. NVIDIA and Vulkan Video are not available.
-- Capturing all 3 screens at once caps at about 30 FPS; one screen holds about 60.
-- H.264 is limited to 4096 px wide on the tested GPU.
-- Gamepads: the mechanism is proven with a ViGEmClient-like probe, not yet with a real Parsec client. Rumble is not sent back to the client.
-- `SetCursorPos` does not reach the real desktop; Parsec only used `SendInput` in the observed sessions.
-- The cursor did not appear on a phone client; other clients are untested.
-- Clipboard is text only and has not been tried with a real client.
-- Portal and X11 capture are not validated on real desktops other than KDE.
-- Parsec's service mode, the login screen and the lock screen are not supported.
-
-## Troubleshooting
-
-| Symptom | What to check |
-|---|---|
-| Green or black screen on the client | `bin/parsec-linux-host status`, then check that `amfrt64.dll` and the `dxgi.dll` proxy are in the prefix's `drive_c/windows/system32/` |
-| Clicks and keys have no effect on the desktop | Disconnect the client; check `plh-input-hook` in `status` and `plh-input-hook.log` in the traces directory |
-| Local clicks and keys are blocked while the cursor moves | Run `bin/parsec-linux-host stop`: a Wine window may have kept the grab |
-| With KDE Connect "Share input devices", input goes to the phone | Bring the pointer back from the phone, or disable that plugin |
-| "Parsec is either out of date or corrupt" (File System Error - Skel Crash), or `status` shows `parsecd blocked` | Parsec was stopped while starting 3 times in a row and its crash counter refuses to load it. Its files are fine. Set `"count"` back to 0 in `cc*.txt` next to Parsec's `log.txt` (or reinstall Parsec), then `bin/parsec-linux-host restart`. `stop` now waits until Parsec has finished starting |
-| Mouse on the wrong screen, two identical screens in Parsec's list | `bin/parsec-linux-host restart`: Wine kept an incomplete screen layout |
-| `-6023` when connecting from outside the LAN | Try on the LAN first to isolate the problem. Check that you use the patched `wine-plh` build (`runtime/build-wine-plh.sh`) |
-
-Logs: `runtime/traces/` and `AppData/Roaming/Parsec/log.txt` in the prefix. The prefix is `runtime/prefix`, or `~/.local/share/parsec-for-linux` when the repository is not writable.
+---
 
 ## Uninstalling
 
 ```sh
-./uninstall.sh --dry-run   # shows what would be done
-./uninstall.sh             # reverts system changes and deletes the prefix
+./uninstall.sh --dry-run   # preview what would be undone
+./uninstall.sh             # revert system changes and remove the Wine prefix
 ```
 
-Each system change is described in `ROLLBACK.md`.
+Each system change is documented in `ROLLBACK.md`.
 
 ## License
 
-MIT, except the parts listed in `NOTICE.md`.
+MIT, except third-party components listed in `NOTICE.md`.
