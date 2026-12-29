@@ -90,7 +90,7 @@ if [ "$NO_SUDO" = 0 ]; then
       curl python3 xz-utils x11-xserver-utils wl-clipboard libnotify-bin \
       pulseaudio-utils desktop-file-utils patch flex bison
     install_opt_apt \
-      gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 gcc-mingw-w64-i686 \
+      libgbm-dev gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 gcc-mingw-w64-i686 \
       libei-dev libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev libxcb-xfixes0-dev \
       libx264-dev python3-pyside6.qtwidgets python3-pyside6.qtnetwork
   elif command -v dnf >/dev/null 2>&1; then
@@ -101,7 +101,7 @@ if [ "$NO_SUDO" = 0 ]; then
       curl python3 xz xrandr wl-clipboard libnotify pulseaudio-utils \
       desktop-file-utils patch flex bison
     install_opt_dnf \
-      mingw64-gcc mingw64-gcc-c++ mingw32-gcc libei-devel libxcb-devel \
+      mesa-libgbm-devel mingw64-gcc mingw64-gcc-c++ mingw32-gcc libei-devel libxcb-devel \
       x264-devel python3-pyside6
   elif command -v zypper >/dev/null 2>&1; then
     echo ">> detected package manager: zypper (openSUSE)"
@@ -111,7 +111,7 @@ if [ "$NO_SUDO" = 0 ]; then
       curl python3 xz xrandr wl-clipboard libnotify-tools pulseaudio-utils \
       desktop-file-utils patch flex bison
     install_opt_zypper \
-      mingw64-cross-gcc mingw64-cross-gcc-c++ mingw32-cross-gcc \
+      Mesa-libgbm-devel mingw64-cross-gcc mingw64-cross-gcc-c++ mingw32-cross-gcc \
       libei-devel libxcb-devel libx264-devel python3-pyside6
   elif command -v xbps-install >/dev/null 2>&1; then
     echo ">> detected package manager: xbps (Void Linux)"

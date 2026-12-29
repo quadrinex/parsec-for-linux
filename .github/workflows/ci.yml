@@ -15,7 +15,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential pkg-config libva-dev libdrm-dev libpipewire-0.3-dev \
+            build-essential pkg-config libva-dev libdrm-dev libgbm-dev libpipewire-0.3-dev \
             libsystemd-dev libwayland-dev wayland-protocols libwayland-bin \
             libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev libxcb-xfixes0-dev \
             libx264-dev gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 \

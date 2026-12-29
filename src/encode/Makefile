@@ -2,12 +2,15 @@
 ROOT    := $(abspath ../..)
 OUT     := $(ROOT)/build/encode
 CC      ?= cc
-PKGS    := libva libva-drm libdrm gbm
+CORE_PKGS := libva libva-drm libdrm
+HAVE_GBM  := $(shell pkg-config --exists gbm && echo 1 || echo 0)
+GBM_CFLAGS := $(if $(filter 1,$(HAVE_GBM)),$(shell pkg-config --cflags gbm),)
+GBM_LIBS   := $(if $(filter 1,$(HAVE_GBM)),$(shell pkg-config --libs gbm),)
 HARDEN_CFLAGS  := -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -Wformat -Wformat-security
 HARDEN_LDFLAGS := -pie -Wl,-z,relro,-z,now
-CFLAGS  += -std=c11 -O2 -g -Wall -Wextra -fPIC -Iinclude $(shell pkg-config --cflags $(PKGS))
+CFLAGS  += -std=c11 -O2 -g -Wall -Wextra -fPIC -Iinclude $(shell pkg-config --cflags $(CORE_PKGS))
 EXE_CFLAGS := $(filter-out -fPIC,$(CFLAGS)) $(HARDEN_CFLAGS) -fPIE
-LDLIBS  += $(shell pkg-config --libs $(PKGS)) -lm -ldl
+LDLIBS  += $(shell pkg-config --libs $(CORE_PKGS)) -lm -ldl
 
 LIBSRC  := plh_enc.c vaapi/va_enc.c nvenc/nvenc_enc.c software/sw_enc.c bitstream/plh_hdr.c
 LIBOBJ  := $(patsubst %.c,$(OUT)/obj/%.o,$(LIBSRC))
@@ -21,7 +24,7 @@ ENC_EXE_OBJS := $(OUT)/obj/bench/encbench.o $(OUT)/obj/tests/test_api.o \
                 $(OUT)/obj/tests/plh-enctest.o $(OUT)/obj/client/plh_client.o
 ENC_PE_OBJS  := $(OUT)/obj-pe/tests/plh-enctest.o $(OUT)/obj-pe/client/plh_client.o
 
-all: $(OUT)/libplhenc.a $(OUT)/encbench $(OUT)/test_api $(OUT)/plh-enctest $(OUT)/plh-enctest.exe
+all: $(OUT)/libplhenc.a $(if $(filter 1,$(HAVE_GBM)),$(OUT)/encbench,) $(OUT)/test_api $(OUT)/plh-enctest $(OUT)/plh-enctest.exe
 
 $(OUT)/obj/tests/plh-enctest.o: tests/plh-enctest.c
 	@mkdir -p $(dir $@)
@@ -57,11 +60,11 @@ $(OUT)/libplhenc.a: $(LIBOBJ)
 
 $(OUT)/obj/bench/encbench.o: bench/encbench.c
 	@mkdir -p $(dir $@)
-	$(CC) $(EXE_CFLAGS) -MMD -MP -c $< -o $@
+	$(CC) $(EXE_CFLAGS) $(GBM_CFLAGS) -MMD -MP -c $< -o $@
 
 $(OUT)/encbench: $(OUT)/obj/bench/encbench.o $(OUT)/libplhenc.a
 	@mkdir -p $(dir $@)
-	$(CC) $(HARDEN_LDFLAGS) $< $(OUT)/libplhenc.a $(LDLIBS) -o $@
+	$(CC) $(HARDEN_LDFLAGS) $< $(OUT)/libplhenc.a $(LDLIBS) $(GBM_LIBS) -o $@
 
 $(OUT)/obj/tests/test_api.o: tests/test_api.c
 	@mkdir -p $(dir $@)

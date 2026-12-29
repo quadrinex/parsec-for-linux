@@ -2,12 +2,39 @@
  * dependency). H.264 only; CPU inputs (NV12, XRGB/ARGB/XBGR/ABGR 32 bits). */
 #define _POSIX_C_SOURCE 200809L
 #include "../plh_enc_internal.h"
+#include <stdio.h>
+#include <string.h>
+
+#if defined(__has_include)
+#if __has_include(<x264.h>)
+#define PLH_HAVE_X264_H 1
+#endif
+#else
+#define PLH_HAVE_X264_H 1
+#endif
+
+#if !defined(PLH_HAVE_X264_H)
+static int sw_query_caps(const char *dev, plh_enc_caps *c)
+{
+    (void)dev; (void)c;
+    return -1;
+}
+static plh_encoder *sw_create(const char *dev, const plh_enc_params *p, char *err, size_t el)
+{
+    (void)dev; (void)p;
+    if (err && el) snprintf(err, el, "software: built without x264 headers");
+    return NULL;
+}
+const struct plh_enc_backend plh_enc_backend_software = {
+    .name = "software",
+    .query_caps = sw_query_caps,
+    .create = sw_create,
+};
+#else
 #include <dlfcn.h>
 #include <limits.h>
 #include <pthread.h>
-#include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #include <x264.h>   /* types only: symbols come from dlopen */
 #ifdef __SSE2__
 #include <emmintrin.h>
@@ -502,3 +529,4 @@ const struct plh_enc_backend plh_enc_backend_software = {
     .release_surface = sw_release, .encode = sw_encode, .set_bitrate = sw_set_bitrate,
     .set_fps = sw_set_fps, .set_qp = sw_set_qp, .get_extradata = sw_get_extradata,
 };
+#endif /* PLH_HAVE_X264_H */
